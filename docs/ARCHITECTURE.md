@@ -470,6 +470,21 @@ prioritized backlog:
 - **No SQL-over-Flight** — a Flight client builds the JSON query shape
   directly; SQL text is a CLI-only entry point today.
 - **No authentication or access control** on the Flight server.
+- **`LabukDbServerApp` now shuts down gracefully, closing a real gap**:
+  `FlightServer.close()` shuts down its own gRPC executor but never
+  awaits it, only the underlying `io.grpc.Server` (confirmed by
+  disassembling `arrow-flight-core` — the same gap `flight.FlightIntegrationTest`
+  first found as an intermittent "Memory was leaked by query" flake, and
+  worked around in its own teardown). The server binary had no shutdown
+  hook at all before this — a `SIGTERM`/Ctrl+C just killed the JVM
+  outright, so the race couldn't manifest, but neither could an
+  in-flight request finish cleanly first. Now: an explicit executor
+  backs the gRPC server, and a registered shutdown hook triggers the
+  close, then blocks the JVM's exit until the main thread's own full
+  cleanup (bounded-awaiting that executor) actually finishes —
+  live-proven under real concurrent Flight load by
+  `LabukDbServerAppShutdownTest`, not just inferred safe from the test
+  suite's own teardown fix.
 - **`DoAction`/`DoExchange`** are unimplemented on the Flight surface —
   no CREATE TABLE RPC, no push-based tailing.
 - **No persistent catalog beyond the local JSON file** — no Hive
