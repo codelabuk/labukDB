@@ -49,11 +49,31 @@ import java.util.List;
  *              record; every resolved value ends up merged into {@code
  *              predicate} or the matching {@link JoinStep#rightPredicate()}
  *              instead.
+ * @param derivedFrom a derived table (<code>FROM (SELECT ...) AS alias</code>)
+ *              — when non-null, {@code table}/{@code joins} are both
+ *              meaningless (always {@code null}/empty) and every other
+ *              field here (columns, predicate, groupBy, aggregates,
+ *              orderBy, limit) is this <em>outer</em> query's own share,
+ *              applied against {@code derivedFrom}'s already-materialized
+ *              result rather than real files — {@code
+ *              core.cli.QueryCommand} resolves {@code derivedFrom} first
+ *              (the exact same machinery a {@code UNION} branch already
+ *              gets), then applies this record's own predicate/aggregate/
+ *              sort/limit on top, via the new {@code
+ *              execution.PredicateFilterOperator} for the predicate step
+ *              specifically (nothing else in this engine evaluates a
+ *              {@link Predicate} against an already-decoded, in-memory
+ *              result — every other {@code WHERE} reaches a real Parquet
+ *              decode instead). Deliberately scoped to the base position
+ *              only for now: a derived table combined with an explicit
+ *              {@code JOIN} (on either side) is rejected at translation
+ *              time with a clear error, not attempted — see {@code
+ *              SqlQueryTranslator}'s own javadoc.
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
                         List<SortKey> orderBy, long limit, List<JoinStep> joins,
-                        List<ScalarSubquery> scalarSubqueries) {
+                        List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom) {
 
     /**
      * One step of a left-deep join chain: joins the table/alias

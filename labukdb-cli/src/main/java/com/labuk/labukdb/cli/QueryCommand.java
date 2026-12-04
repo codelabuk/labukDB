@@ -8,6 +8,7 @@ import com.labuk.labukdb.core.execution.CombinedQueryExecutor;
 import com.labuk.labukdb.core.execution.FileScan;
 import com.labuk.labukdb.core.execution.HashJoinOperator;
 import com.labuk.labukdb.core.execution.JoinType;
+import com.labuk.labukdb.core.execution.PredicateFilterOperator;
 import com.labuk.labukdb.core.execution.RowDeduplicator;
 import com.labuk.labukdb.core.execution.SortKey;
 import com.labuk.labukdb.core.execution.SortLimitOperator;
@@ -147,6 +148,10 @@ final class QueryCommand {
                 return;
             }
             SqlQuery rawQuery = ((SqlStatement.Single) statement).query();
+            if (rawQuery.derivedFrom() != null) {
+                runSqlDerivedTable(rawQuery, catalog, parsed, allocator);
+                return;
+            }
             Optional<SqlQuery> resolvedQuery = resolveScalarSubqueries(rawQuery, catalog, parsed, allocator);
             if (resolvedQuery.isEmpty()) {
                 // SQL engine Phase 4 increment 2: a scalar subquery resolved
@@ -329,7 +334,7 @@ final class QueryCommand {
         }
 
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
-                finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of()));
+                finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom()));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
@@ -787,6 +792,67 @@ final class QueryCommand {
         }
         result.setRowCount(rowCount);
         return result;
+    }
+
+    /**
+     * {@code FROM (SELECT ...) AS alias}: materializes the derived
+     * table's own inner query first via {@link #materializeForUnion} --
+     * the exact same resolve-and-materialize machinery a UNION branch
+     * already gets, since both need the same thing: an arbitrary
+     * {@code SqlQuery}'s result held fully in memory before anything else
+     * can run on top of it -- then applies this outer query's own
+     * {@code WHERE} (via {@link PredicateFilterOperator}, since there's no
+     * file left to push it down to), {@code GROUP BY}/aggregates, and
+     * {@code ORDER BY}/{@code LIMIT} on that materialized result, in that
+     * order, same as every other query shape in this engine.
+     */
+    private static void runSqlDerivedTable(SqlQuery query, TableCatalog catalog, CliArgs parsed,
+                                              BufferAllocator allocator) throws Exception {
+        Optional<VectorSchemaRoot> innerResult = materializeForUnion(query.derivedFrom(), catalog, parsed, allocator);
+        if (innerResult.isEmpty()) {
+            System.out.println("0 row(s)");
+            return;
+        }
+
+        VectorSchemaRoot current = innerResult.get();
+        try {
+            if (query.predicate() != null) {
+                VectorSchemaRoot filtered = new PredicateFilterOperator().filter(current, query.predicate(), allocator);
+                current.close();
+                current = filtered;
+            }
+
+            boolean aggregating = !query.groupByColumns().isEmpty() || !query.aggregates().isEmpty();
+            if (aggregating) {
+                VectorSchemaRoot aggregated = new AggregateOperator().aggregate(
+                        List.of(current), query.groupByColumns(), query.aggregates(), allocator);
+                current.close();
+                current = aggregated;
+            }
+
+            if (!query.orderBy().isEmpty() || query.limit() >= 0) {
+                VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(current, query.orderBy(), query.limit(), allocator);
+                current.close();
+                current = sorted;
+            }
+
+            // Same "aggregate's own output is already the final shape"
+            // convention runSqlJoin already uses -- only trim down to the
+            // explicit SELECT list when nothing aggregated (an aggregate's
+            // groupBy++outputs IS that final shape already).
+            if (!aggregating && !query.columns().isEmpty()) {
+                VectorSchemaRoot projected = projectColumns(current, query.columns(), allocator);
+                current.close();
+                current = projected;
+            }
+
+            printHeader(current);
+            printRows(current, current.getRowCount());
+            System.out.println();
+            System.out.println(current.getRowCount() + " row(s)");
+        } finally {
+            current.close();
+        }
     }
 
     private static void printResolvedSummary(String displayName, String versionLabel, ResolvedScan resolved) {

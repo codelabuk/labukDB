@@ -279,6 +279,9 @@ public final class SqlQueryTranslator {
      */
     private static SqlQuery translateStatement(PlainSelect plainSelect) {
         FromItem fromItem = plainSelect.getFromItem();
+        if (fromItem instanceof ParenthesedSelect derivedTable) {
+            return translateDerivedTable(plainSelect, derivedTable);
+        }
         if (!(fromItem instanceof Table table)) {
             throw new IllegalArgumentException("FROM must be a plain table reference, not a subquery: " + fromItem);
         }
@@ -295,6 +298,80 @@ public final class SqlQueryTranslator {
             return translateJoin(plainSelect, table, hasExplicitJoins ? joins : List.of());
         }
 
+        FlatQueryShape shape = buildFlatShape(plainSelect);
+        // When aggregating, "columns" isn't a separate projection concept --
+        // the output is groupByColumns ++ aggregate outputs (AggregateOperator's
+        // own shape); plain SELECT items collected above are not otherwise used.
+        List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
+                ? shape.columns() : List.of();
+
+        return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
+                shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null);
+    }
+
+    /**
+     * {@code FROM (SELECT ...) AS alias}. The derived table's own inner
+     * query is translated independently via {@link #translateStatement} --
+     * the exact same single-query validation a top-level {@code SELECT}
+     * gets, so it may itself have a {@code JOIN}, its own {@code WHERE}/
+     * {@code GROUP BY}/aggregates/{@code ORDER BY}/{@code LIMIT}, or its
+     * own subqueries, all for free, zero new validation here. The outer
+     * query's own shape (columns/predicate/groupBy/aggregates/orderBy/limit)
+     * is built by the exact same {@link #buildFlatShape} the plain,
+     * non-join path above uses -- bare, unqualified column names, since a
+     * derived table is always the only thing in scope here (see the scope
+     * boundary below). {@code core.cli.QueryCommand} resolves {@code
+     * derivedFrom} first (the exact same machinery a {@code UNION} branch
+     * already gets), then applies this outer shape on top.
+     *
+     * <b>Scope, stated plainly:</b> a derived table combined with an
+     * explicit {@code JOIN} (on either side — jsqlparser accepts
+     * {@code (SELECT ...) a JOIN b ON ...} as a valid parse, confirmed via
+     * a real parse) or with an outer {@code IN}/{@code EXISTS}/scalar
+     * subquery condition is rejected with a clear error, not attempted:
+     * {@code QueryCommand} would need to materialize the derived table
+     * AND resolve a real table's files, then join one already-in-memory
+     * side against one file-backed side -- a shape nothing here wires up
+     * yet. An alias is required ({@code FROM (SELECT ...)} with no
+     * {@code AS alias} parses, confirmed via a real parse, but is
+     * rejected here) -- real SQL requires one too.
+     */
+    private static SqlQuery translateDerivedTable(PlainSelect outer, ParenthesedSelect derivedTable) {
+        if (derivedTable.getAlias() == null) {
+            throw new IllegalArgumentException(
+                    "A derived table in FROM requires an alias, e.g. FROM (SELECT ...) AS t: " + outer);
+        }
+        List<Join> joins = outer.getJoins();
+        if (joins != null && !joins.isEmpty()) {
+            throw new IllegalArgumentException("A derived table in FROM combined with JOIN is not supported yet: " + outer);
+        }
+        if (outer.getWhere() != null && containsSubqueryCondition(outer.getWhere())) {
+            throw new IllegalArgumentException("A derived table in FROM combined with an IN/EXISTS/scalar "
+                    + "subquery in the outer WHERE is not supported yet: " + outer);
+        }
+
+        PlainSelect innerPlainSelect;
+        try {
+            innerPlainSelect = derivedTable.getPlainSelect();
+        } catch (ClassCastException e) {
+            throw new IllegalArgumentException("A derived table in FROM must be a plain SELECT, not UNION/etc.: " + outer);
+        }
+        SqlQuery innerQuery = translateStatement(innerPlainSelect);
+
+        FlatQueryShape shape = buildFlatShape(outer);
+        List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
+                ? shape.columns() : List.of();
+
+        return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
+                shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), innerQuery);
+    }
+
+    /** The columns/predicate/groupBy/aggregates/orderBy/limit shape shared by the plain non-join path and a derived table's outer query -- see {@link #translateDerivedTable}'s own javadoc for why these can't be qualified/joined. */
+    private record FlatQueryShape(List<String> columns, Predicate predicate, List<String> groupByColumns,
+                                   List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit) {
+    }
+
+    private static FlatQueryShape buildFlatShape(PlainSelect plainSelect) {
         List<String> columns = new ArrayList<>();
         List<AggregateSpec> aggregates = new ArrayList<>();
         for (SelectItem<?> item : plainSelect.getSelectItems()) {
@@ -340,12 +417,7 @@ public final class SqlQueryTranslator {
             limit = longLiteral(plainSelect.getLimit().getRowCount());
         }
 
-        // When aggregating, "columns" isn't a separate projection concept --
-        // the output is groupByColumns ++ aggregate outputs (AggregateOperator's
-        // own shape); plain SELECT items collected above are not otherwise used.
-        List<String> effectiveColumns = (groupByColumns.isEmpty() && aggregates.isEmpty()) ? columns : List.of();
-
-        return new SqlQuery(table.getName(), null, effectiveColumns, predicate, groupByColumns, aggregates, orderBy, limit, List.of(), List.of());
+        return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit);
     }
 
     /**
@@ -477,7 +549,7 @@ public final class SqlQueryTranslator {
         steps.addAll(subquerySteps);
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
-                groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries);
+                groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null);
     }
 
     private static JoinType joinType(Join join) {

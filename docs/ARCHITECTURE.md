@@ -374,7 +374,7 @@ is heuristic), a `WHERE` condition on the non-preserved side of
 `LEFT`/`RIGHT` or on either side of `FULL` (rejected with a clear error
 at translation time — pre-filtering it would silently change which rows
 get null-padded; a condition on the preserved side works normally), a
-derived table in `FROM`, a wholly uncorrelated `EXISTS`/`NOT EXISTS`
+wholly uncorrelated `EXISTS`/`NOT EXISTS`
 with no shared column to any outer table at all (`HashJoinOperator`
 always needs at least one key), a scalar subquery with its own `JOIN`
 or `GROUP BY` inside it, computed
@@ -412,6 +412,32 @@ and `INTERSECT`/`EXCEPT` (jsqlparser parses all four set operations into
 the same shape; only `UNION` is implemented). A mixed `UNION`/
 `UNION ALL` chain is rejected — every operation in one chain must be
 the same kind.
+
+**Derived table in `FROM`** (`FROM (SELECT ...) AS alias`): done,
+live-verified against real MinIO. The inner query is translated
+independently via the same single-query logic every top-level `SELECT`
+gets, so it may itself be a join, have its own `WHERE`/`GROUP BY`/
+aggregates/`ORDER BY`/`LIMIT`, or its own subqueries, all for free.
+`QueryCommand` resolves and materializes it first (the exact same
+`materializeForUnion` a `UNION` branch already uses), then applies the
+*outer* query's own `WHERE`/`GROUP BY`/aggregates/`ORDER BY`/`LIMIT` on
+top of that already-in-memory result — the `WHERE` step needed a
+genuinely new piece, the new `PredicateFilterOperator`, since nothing
+else in this engine evaluates a `Predicate` against an already-decoded
+result; every other `WHERE` reaches a real Parquet decode instead. An
+alias is required. Not supported yet, named plainly: a derived table
+combined with an explicit `JOIN` (on either side — jsqlparser accepts
+this as a valid parse) or with an outer `IN`/`EXISTS`/scalar subquery
+condition, both rejected with a clear error at translation time.
+Separately, this surfaced (did not introduce) a pre-existing, engine-wide
+limitation: a plain-column `SELECT item AS alias` is silently ignored
+everywhere, not just here — `buildFlatShape`/`requireQualifiedColumnName`
+both only ever use the column's own (bare or fully-qualified) name, never
+`SelectItem.getAlias()`. A derived table's outer query must therefore
+reference an inner column by its real exposed name (bare for a plain
+single-table inner query, `alias.column`-qualified if the inner query is
+itself a join) — an aggregate's own `AS alias` is unaffected, since that
+one is already honored.
 
 ## Type system
 

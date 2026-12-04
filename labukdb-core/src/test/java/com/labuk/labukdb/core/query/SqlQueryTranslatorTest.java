@@ -623,4 +623,78 @@ class SqlQueryTranslatorTest {
                         "SELECT a FROM x UNION ((SELECT a FROM y) UNION (SELECT a FROM z))"));
         assertNotNull(thrown.getMessage());
     }
+
+    // -- Derived table in FROM --
+
+    @Test
+    void derivedTable_plainFilter_parsesIntoDerivedFromWithOuterShape() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT x FROM (SELECT a AS x, b FROM t WHERE b > 1) AS sub WHERE x > 5");
+
+        assertNull(query.table());
+        assertEquals("sub", query.baseAlias());
+        assertNotNull(query.derivedFrom());
+        assertEquals("t", query.derivedFrom().table());
+        assertEquals(List.of("x"), query.columns());
+        assertNotNull(query.predicate());
+    }
+
+    @Test
+    void derivedTable_innerQueryIsFullyOrdinary_canHaveItsOwnJoin() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT y FROM (SELECT a.z AS y FROM a JOIN b ON a.id = b.id) AS sub");
+
+        assertEquals(1, query.derivedFrom().joins().size());
+    }
+
+    @Test
+    void derivedTable_withGroupByAndAggregate_onTheOuterQuery() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT level, COUNT(amount) AS cnt FROM (SELECT level, amount FROM logs) AS sub GROUP BY level");
+
+        assertEquals(List.of("level"), query.groupByColumns());
+        assertEquals(1, query.aggregates().size());
+        assertEquals("cnt", query.aggregates().get(0).outputName());
+    }
+
+    @Test
+    void derivedTable_withOrderByAndLimit_onTheOuterQuery() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT x FROM (SELECT a AS x FROM t) AS sub ORDER BY x DESC LIMIT 3");
+
+        assertEquals(1, query.orderBy().size());
+        assertFalse(query.orderBy().get(0).ascending());
+        assertEquals(3, query.limit());
+    }
+
+    @Test
+    void derivedTable_noAlias_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT x FROM (SELECT a AS x FROM t)"));
+        assertTrue(thrown.getMessage().contains("alias"), thrown.getMessage());
+    }
+
+    @Test
+    void derivedTable_combinedWithExplicitJoin_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate(
+                        "SELECT a.y FROM (SELECT z FROM t) a JOIN b ON a.y = b.y"));
+        assertTrue(thrown.getMessage().contains("JOIN"), thrown.getMessage());
+    }
+
+    @Test
+    void derivedTable_combinedWithOuterExistsSubquery_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate(
+                        "SELECT x FROM (SELECT a AS x FROM t) AS sub WHERE EXISTS (SELECT 1 FROM u WHERE u.id = sub.x)"));
+        assertNotNull(thrown.getMessage());
+    }
+
+    @Test
+    void derivedTable_asAJoinRightSide_stillRejectedByExistingJoinCheck() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate(
+                        "SELECT a.x FROM t a JOIN (SELECT y FROM u) b ON a.x = b.y"));
+        assertTrue(thrown.getMessage().contains("subquery"), thrown.getMessage());
+    }
 }
