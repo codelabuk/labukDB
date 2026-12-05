@@ -2,6 +2,9 @@ package com.labuk.labukdb.core.query;
 
 import com.labuk.labukdb.core.execution.AggregateFunction;
 import com.labuk.labukdb.core.execution.AggregateSpec;
+import com.labuk.labukdb.core.execution.ArithmeticOp;
+import com.labuk.labukdb.core.execution.ComputedColumnSpec;
+import com.labuk.labukdb.core.execution.ComputedExpr;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.SortKey;
 import com.labuk.labukdb.core.planner.ComparisonOp;
@@ -13,6 +16,10 @@ import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.expression.NotExpression;
 import net.sf.jsqlparser.expression.StringValue;
+import net.sf.jsqlparser.expression.operators.arithmetic.Addition;
+import net.sf.jsqlparser.expression.operators.arithmetic.Division;
+import net.sf.jsqlparser.expression.operators.arithmetic.Multiplication;
+import net.sf.jsqlparser.expression.operators.arithmetic.Subtraction;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
 import net.sf.jsqlparser.expression.operators.conditional.OrExpression;
 import net.sf.jsqlparser.expression.operators.relational.ComparisonOperator;
@@ -318,7 +325,7 @@ public final class SqlQueryTranslator {
                 ? shape.columns() : List.of();
 
         return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
-                shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null);
+                shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null, shape.computedColumns());
     }
 
     /**
@@ -375,27 +382,36 @@ public final class SqlQueryTranslator {
                 ? shape.columns() : List.of();
 
         return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
-                shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), innerQuery);
+                shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(),
+                innerQuery, shape.computedColumns());
     }
 
-    /** The columns/predicate/groupBy/aggregates/orderBy/limit shape shared by the plain non-join path and a derived table's outer query -- see {@link #translateDerivedTable}'s own javadoc for why these can't be qualified/joined. */
+    /** The columns/predicate/groupBy/aggregates/orderBy/limit/computedColumns shape shared by the plain non-join path and a derived table's outer query -- see {@link #translateDerivedTable}'s own javadoc for why these can't be qualified/joined. */
     private record FlatQueryShape(List<String> columns, Predicate predicate, List<String> groupByColumns,
-                                   List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit) {
+                                   List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit,
+                                   List<ComputedColumnSpec> computedColumns) {
     }
 
     private static FlatQueryShape buildFlatShape(PlainSelect plainSelect) {
         List<String> columns = new ArrayList<>();
         List<AggregateSpec> aggregates = new ArrayList<>();
+        List<ComputedColumnSpec> computedColumns = new ArrayList<>();
         for (SelectItem<?> item : plainSelect.getSelectItems()) {
             Expression expr = item.getExpression();
             if (expr instanceof Column column) {
                 columns.add(column.getColumnName());
             } else if (expr instanceof Function function) {
                 aggregates.add(toAggregateSpec(function, item));
+            } else if (isArithmeticExpression(expr)) {
+                computedColumns.add(toComputedColumnSpec(expr, item, null));
             } else {
-                throw new IllegalArgumentException("Unsupported SELECT item (only plain columns and "
-                        + "aggregate functions are supported): " + expr);
+                throw new IllegalArgumentException("Unsupported SELECT item (only plain columns, aggregate "
+                        + "functions, and computed arithmetic expressions are supported): " + expr);
             }
+        }
+        if (!computedColumns.isEmpty() && !aggregates.isEmpty()) {
+            throw new IllegalArgumentException("A computed SELECT expression combined with an aggregate "
+                    + "function is not supported yet: " + plainSelect);
         }
 
         Predicate predicate = plainSelect.getWhere() == null ? null : toPredicate(plainSelect.getWhere());
@@ -411,6 +427,10 @@ public final class SqlQueryTranslator {
                 }
                 groupByColumns.add(column.getColumnName());
             }
+        }
+        if (!computedColumns.isEmpty() && !groupByColumns.isEmpty()) {
+            throw new IllegalArgumentException("A computed SELECT expression combined with GROUP BY "
+                    + "is not supported yet: " + plainSelect);
         }
 
         List<SortKey> orderBy = new ArrayList<>();
@@ -429,7 +449,68 @@ public final class SqlQueryTranslator {
             limit = longLiteral(plainSelect.getLimit().getRowCount());
         }
 
-        return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit);
+        return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, computedColumns);
+    }
+
+    /** SQL engine, computed SELECT expressions increment 1: {@code +}/{@code -}/{@code *}/{@code /} only -- no scalar functions, no {@code CASE}, no string concatenation. */
+    private static boolean isArithmeticExpression(Expression expr) {
+        if (expr instanceof ParenthesedExpressionList<?> parens && parens.size() == 1) {
+            return isArithmeticExpression(parens.get(0));
+        }
+        return expr instanceof Addition || expr instanceof Subtraction
+                || expr instanceof Multiplication || expr instanceof Division;
+    }
+
+    /** Requires an alias, same discipline {@link #toAggregateSpec} already enforces -- a computed expression has no natural name. */
+    private static ComputedColumnSpec toComputedColumnSpec(Expression expr, SelectItem<?> item, Set<String> allAliases) {
+        if (item.getAlias() == null) {
+            throw new IllegalArgumentException(
+                    "A computed SELECT expression requires an alias, e.g. a + b AS sum: " + expr);
+        }
+        return new ComputedColumnSpec(toComputedExpr(expr, allAliases), item.getUnquotedAliasName());
+    }
+
+    /**
+     * Recursively walks an arithmetic expression tree into a {@link
+     * ComputedExpr}. {@code allAliases} is {@code null} for the plain,
+     * non-join path (bare column names, matching {@link #buildFlatShape}'s
+     * own convention everywhere else); non-null for a join, reusing {@link
+     * #requireQualifiedColumnName} so a computed expression's column
+     * references follow the exact same table-qualification rule every
+     * other column reference in a joined query already enforces.
+     */
+    private static ComputedExpr toComputedExpr(Expression expr, Set<String> allAliases) {
+        if (expr instanceof ParenthesedExpressionList<?> parens && parens.size() == 1) {
+            return toComputedExpr(parens.get(0), allAliases);
+        }
+        if (expr instanceof Column column) {
+            String name = allAliases == null ? column.getColumnName() : requireQualifiedColumnName(column, allAliases);
+            return new ComputedExpr.ColumnRef(name);
+        }
+        if (expr instanceof LongValue longValue) {
+            return new ComputedExpr.NumberLiteral(longValue.getValue());
+        }
+        if (expr instanceof DoubleValue doubleValue) {
+            return new ComputedExpr.NumberLiteral(doubleValue.getValue());
+        }
+        if (expr instanceof Addition addition) {
+            return new ComputedExpr.BinaryOp(toComputedExpr(addition.getLeftExpression(), allAliases),
+                    ArithmeticOp.ADD, toComputedExpr(addition.getRightExpression(), allAliases));
+        }
+        if (expr instanceof Subtraction subtraction) {
+            return new ComputedExpr.BinaryOp(toComputedExpr(subtraction.getLeftExpression(), allAliases),
+                    ArithmeticOp.SUBTRACT, toComputedExpr(subtraction.getRightExpression(), allAliases));
+        }
+        if (expr instanceof Multiplication multiplication) {
+            return new ComputedExpr.BinaryOp(toComputedExpr(multiplication.getLeftExpression(), allAliases),
+                    ArithmeticOp.MULTIPLY, toComputedExpr(multiplication.getRightExpression(), allAliases));
+        }
+        if (expr instanceof Division division) {
+            return new ComputedExpr.BinaryOp(toComputedExpr(division.getLeftExpression(), allAliases),
+                    ArithmeticOp.DIVIDE, toComputedExpr(division.getRightExpression(), allAliases));
+        }
+        throw new IllegalArgumentException("Computed SELECT expressions only support +, -, *, / over plain "
+                + "columns and numeric literals: " + expr);
     }
 
     /**
@@ -474,16 +555,23 @@ public final class SqlQueryTranslator {
 
         List<String> joinColumns = new ArrayList<>();
         List<AggregateSpec> aggregates = new ArrayList<>();
+        List<ComputedColumnSpec> computedColumns = new ArrayList<>();
         for (SelectItem<?> item : plainSelect.getSelectItems()) {
             Expression expr = item.getExpression();
             if (expr instanceof Column column) {
                 joinColumns.add(requireQualifiedColumnName(column, allAliases));
             } else if (expr instanceof Function function) {
                 aggregates.add(toJoinAggregateSpec(function, item, allAliases));
+            } else if (isArithmeticExpression(expr)) {
+                computedColumns.add(toComputedColumnSpec(expr, item, allAliases));
             } else {
-                throw new IllegalArgumentException("Unsupported SELECT item (only plain columns and "
-                        + "aggregate functions are supported): " + expr);
+                throw new IllegalArgumentException("Unsupported SELECT item (only plain columns, aggregate "
+                        + "functions, and computed arithmetic expressions are supported): " + expr);
             }
+        }
+        if (!computedColumns.isEmpty() && !aggregates.isEmpty()) {
+            throw new IllegalArgumentException("A computed SELECT expression combined with an aggregate "
+                    + "function is not supported yet: " + plainSelect);
         }
 
         List<String> groupByColumns = new ArrayList<>();
@@ -494,6 +582,10 @@ public final class SqlQueryTranslator {
                 }
                 groupByColumns.add(requireQualifiedColumnName(column, allAliases));
             }
+        }
+        if (!computedColumns.isEmpty() && !groupByColumns.isEmpty()) {
+            throw new IllegalArgumentException("A computed SELECT expression combined with GROUP BY "
+                    + "is not supported yet: " + plainSelect);
         }
 
         List<SortKey> orderBy = new ArrayList<>();
@@ -568,7 +660,7 @@ public final class SqlQueryTranslator {
         steps.addAll(subquerySteps);
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
-                groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null);
+                groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns);
     }
 
     private static JoinType joinType(Join join) {

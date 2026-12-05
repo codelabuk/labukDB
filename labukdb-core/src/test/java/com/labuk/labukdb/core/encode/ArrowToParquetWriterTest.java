@@ -6,6 +6,11 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.TimeStampMicroTZVector;
+import org.apache.arrow.vector.TimeStampMicroVector;
+import org.apache.arrow.vector.TimeStampMilliVector;
+import org.apache.arrow.vector.TimeStampNanoVector;
+import org.apache.arrow.vector.TimeStampSecVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.MapVector;
@@ -15,10 +20,14 @@ import org.apache.arrow.vector.complex.impl.UnionListWriter;
 import org.apache.arrow.vector.complex.impl.UnionMapWriter;
 import org.apache.arrow.vector.complex.writer.BaseWriter;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
+import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.hadoop.ParquetReader;
+import org.apache.parquet.hadoop.example.GroupReadSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -96,6 +105,118 @@ class ArrowToParquetWriterTest {
                 assertFalse(price.isNull(0));
                 assertTrue(price.isNull(1));
             }
+        }
+    }
+
+    /**
+     * SQL engine, {@code ArrowToParquetWriter} timestamp correctness bug:
+     * the written Parquet schema always declares {@code
+     * TIMESTAMP(isAdjustedToUTC=true, unit=MICROS)} regardless of the
+     * source column's own unit, so the raw {@code INT64} actually written
+     * must always be in micros -- read it back via raw {@code
+     * GroupReadSupport} (not {@link ParquetToArrowReader}, which doesn't
+     * yet recognize the {@code TIMESTAMP} logical type on read -- a
+     * separate, pre-existing read-side gap, not this bug) to prove the
+     * scaling itself, independent of any Arrow-side reinterpretation.
+     */
+    private long readRawLong(File file, String column) throws Exception {
+        try (ParquetReader<Group> reader = ParquetReader
+                .builder(new GroupReadSupport(), new org.apache.hadoop.fs.Path(file.getAbsolutePath()))
+                .build()) {
+            Group group = reader.read();
+            return group.getLong(column, 0);
+        }
+    }
+
+    @Test
+    void write_secondUnitTimestamp_scaledUpToMicrosInTheWrittenSchema(@TempDir File tempDir) throws Exception {
+        File file = new File(tempDir, "ts_sec.parquet");
+        Field tsField = new Field("ts", FieldType.nullable(new ArrowType.Timestamp(TimeUnit.SECOND, null)), null);
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = VectorSchemaRoot.create(new Schema(List.of(tsField)), allocator)) {
+            batch.allocateNew();
+            ((TimeStampSecVector) batch.getVector("ts")).setSafe(0, 1_700_000_000L);
+            batch.setRowCount(1);
+
+            new ArrowToParquetWriter().write(file, batch);
+
+            assertEquals(1_700_000_000L * 1_000_000L, readRawLong(file, "ts"));
+        }
+    }
+
+    @Test
+    void write_millisecondUnitTimestamp_pastBugThrewClassCastException(@TempDir File tempDir) throws Exception {
+        File file = new File(tempDir, "ts_milli.parquet");
+        Field tsField = new Field("ts", FieldType.nullable(new ArrowType.Timestamp(TimeUnit.MILLISECOND, null)), null);
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = VectorSchemaRoot.create(new Schema(List.of(tsField)), allocator)) {
+            batch.allocateNew();
+            ((TimeStampMilliVector) batch.getVector("ts")).setSafe(0, 1_700_000_000_123L);
+            batch.setRowCount(1);
+
+            // Before the fix: ClassCastException (TimeStampMilliVector cast to
+            // TimeStampMicroVector). Now: no crash, and correctly scaled.
+            new ArrowToParquetWriter().write(file, batch);
+
+            assertEquals(1_700_000_000_123L * 1_000L, readRawLong(file, "ts"));
+        }
+    }
+
+    @Test
+    void write_microsecondUnitTimestamp_writtenUnchanged(@TempDir File tempDir) throws Exception {
+        File file = new File(tempDir, "ts_micro.parquet");
+        Field tsField = new Field("ts", FieldType.nullable(new ArrowType.Timestamp(TimeUnit.MICROSECOND, null)), null);
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = VectorSchemaRoot.create(new Schema(List.of(tsField)), allocator)) {
+            batch.allocateNew();
+            ((TimeStampMicroVector) batch.getVector("ts")).setSafe(0, 1_700_000_000_123_456L);
+            batch.setRowCount(1);
+
+            new ArrowToParquetWriter().write(file, batch);
+
+            assertEquals(1_700_000_000_123_456L, readRawLong(file, "ts"));
+        }
+    }
+
+    @Test
+    void write_nanosecondUnitTimestamp_truncatedDownToMicros(@TempDir File tempDir) throws Exception {
+        File file = new File(tempDir, "ts_nano.parquet");
+        Field tsField = new Field("ts", FieldType.nullable(new ArrowType.Timestamp(TimeUnit.NANOSECOND, null)), null);
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = VectorSchemaRoot.create(new Schema(List.of(tsField)), allocator)) {
+            batch.allocateNew();
+            ((TimeStampNanoVector) batch.getVector("ts")).setSafe(0, 1_700_000_000_123_456_789L);
+            batch.setRowCount(1);
+
+            new ArrowToParquetWriter().write(file, batch);
+
+            assertEquals(1_700_000_000_123_456L, readRawLong(file, "ts"));
+        }
+    }
+
+    /**
+     * Timezone-aware vectors (e.g. {@code TIMESTAMP(unit=MICROS,
+     * timezone="UTC")}, the shape Kafka Connect/Debezium sources often
+     * produce) are a distinct Arrow vector subclass from their
+     * timezone-naive counterpart, but {@code TimeStampVector} (the
+     * common abstract base {@link ArrowToParquetWriter#toMicros} relies
+     * on being reachable via a single cast) covers both -- the old code's
+     * cast to the concrete {@code TimeStampMicroVector} class would have
+     * thrown here too, timezone aside.
+     */
+    @Test
+    void write_timezoneAwareTimestamp_pastBugThrewClassCastExceptionRegardlessOfUnit(@TempDir File tempDir) throws Exception {
+        File file = new File(tempDir, "ts_tz.parquet");
+        Field tsField = new Field("ts", FieldType.nullable(new ArrowType.Timestamp(TimeUnit.MICROSECOND, "UTC")), null);
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = VectorSchemaRoot.create(new Schema(List.of(tsField)), allocator)) {
+            batch.allocateNew();
+            ((TimeStampMicroTZVector) batch.getVector("ts")).setSafe(0, 1_700_000_000_123_456L);
+            batch.setRowCount(1);
+
+            new ArrowToParquetWriter().write(file, batch);
+
+            assertEquals(1_700_000_000_123_456L, readRawLong(file, "ts"));
         }
     }
 

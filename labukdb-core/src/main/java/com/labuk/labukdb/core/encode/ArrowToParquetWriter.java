@@ -9,12 +9,13 @@ import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
-import org.apache.arrow.vector.TimeStampMicroVector;
+import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.MapVector;
 import org.apache.arrow.vector.complex.StructVector;
+import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.hadoop.conf.Configuration;
@@ -52,7 +53,11 @@ import java.nio.charset.StandardCharsets;
  * side's {@code ArrowSchemaMapper} minus INT96 plus two additions —
  * INT32, INT64, FLOAT, DOUBLE, BOOLEAN, UTF8 (BINARY), a modern
  * {@code TIMESTAMP(isAdjustedToUTC=true, unit=MICROS)} logical type for
- * Arrow {@code Timestamp} columns, and DECIMAL (Decimal128 only,
+ * Arrow {@code Timestamp} columns of <em>any</em> unit (second/milli/
+ * micro/nano) or timezone-awareness — {@link #toMicros} converts every
+ * incoming value to micros before writing, since the written schema's
+ * unit is always fixed regardless of the source column's own unit — and
+ * DECIMAL (Decimal128 only,
  * precision ≤38 — see {@link DecimalCodec}), always written as a
  * constant 16-byte {@code FIXED_LEN_BYTE_ARRAY} regardless of actual
  * precision (one simple encoding path, not the minimal-bytes-for-precision
@@ -152,8 +157,8 @@ public final class ArrowToParquetWriter {
         String name = vector.getField().getName();
         ArrowType type = vector.getField().getType();
 
-        if (type instanceof ArrowType.Timestamp) {
-            group.append(name, ((TimeStampMicroVector) vector).get(row));
+        if (type instanceof ArrowType.Timestamp timestampType) {
+            group.append(name, toMicros(((TimeStampVector) vector).get(row), timestampType.getUnit()));
         } else if (type instanceof ArrowType.Decimal decimalType) {
             BigDecimal value = ((DecimalVector) vector).getObject(row);
             byte[] bytes = DecimalCodec.toFixedLengthBytes(value, decimalType.getScale());
@@ -362,6 +367,35 @@ public final class ArrowToParquetWriter {
             return new GroupType(repetition, name, children);
         }
         throw unsupported(name, type);
+    }
+
+    /**
+     * This writer's Parquet schema always declares {@code
+     * TIMESTAMP(isAdjustedToUTC=true, unit=MICROS)} regardless of the
+     * incoming Arrow column's own unit (see {@link #toParquetType}) — so
+     * every value must be converted to microseconds before writing, not
+     * merely read via the right vector subclass. Before this method
+     * existed, a non-micro-unit column (seconds/millis/nanos — e.g. a
+     * Kafka-sourced millisecond timestamp) either threw a {@code
+     * ClassCastException} (the old code unconditionally cast to {@code
+     * TimeStampMicroVector}) or, had that cast merely been loosened
+     * without this scaling, would have written the raw unscaled value
+     * into a column declared as micros — silently producing a wildly
+     * wrong instant, a correctness bug worse than the crash. {@code
+     * TimeStampVector} (the common abstract base every concrete
+     * timestamp vector, timezone-aware or not, extends) is what actually
+     * fixes the {@code ClassCastException} — timezone is purely
+     * interpretive metadata on the Arrow side (the stored {@code long}
+     * is always an epoch count in the declared unit regardless of
+     * timezone), so no separate timezone handling is needed here.
+     */
+    private static long toMicros(long value, TimeUnit unit) {
+        return switch (unit) {
+            case SECOND -> value * 1_000_000L;
+            case MILLISECOND -> value * 1_000L;
+            case MICROSECOND -> value;
+            case NANOSECOND -> value / 1_000L;
+        };
     }
 
     private static UnsupportedOperationException unsupported(String column, ArrowType type) {

@@ -14,7 +14,7 @@ class PushProjectIntoScanTest {
 
     @Test
     void plainSelect_pushesSelectColumnsIntoScanAndDropsProject() {
-        LogicalPlan plan = new Project(new TableScan("logs", null, null), List.of("service", "amount"));
+        LogicalPlan plan = new Project(new TableScan("logs", null, null), List.of("service", "amount"), List.of());
 
         LogicalPlan result = new PushProjectIntoScan().apply(plan);
 
@@ -26,7 +26,7 @@ class PushProjectIntoScanTest {
     void withOrderBy_unionsSortColumnsIntoScan() {
         LogicalPlan plan = new Project(
                 new Sort(new TableScan("logs", null, null), List.of(new SortKey("amount", false))),
-                List.of("amount"));
+                List.of("amount"), List.of());
 
         LogicalPlan result = new PushProjectIntoScan().apply(plan);
 
@@ -40,13 +40,24 @@ class PushProjectIntoScanTest {
         LogicalPlan plan = new Project(
                 new Aggregate(new TableScan("logs", null, null),
                         List.of("level"), List.of(new AggregateSpec("amount", AggregateFunction.COUNT, "cnt"))),
-                List.of()); // SqlQueryTranslator leaves columns() empty once aggregating
+                List.of(), List.of()); // SqlQueryTranslator leaves columns() empty once aggregating
 
         LogicalPlan result = new PushProjectIntoScan().apply(plan);
 
         Aggregate aggregate = assertInstanceOf(Aggregate.class, result);
         TableScan scan = assertInstanceOf(TableScan.class, aggregate.input());
         assertEquals(List.of("level", "amount"), scan.requestedColumns());
+    }
+
+    /** SQL engine, computed SELECT expressions increment 1: a computed expression's own operand columns get decoded even when neither is otherwise in the plain SELECT list. */
+    @Test
+    void withExtraColumnsNeeded_unionsThemIntoScanEvenWhenNotInPlainColumns() {
+        LogicalPlan plan = new Project(new TableScan("logs", null, null), List.of("service"), List.of("amount", "tax"));
+
+        LogicalPlan result = new PushProjectIntoScan().apply(plan);
+
+        TableScan scan = assertInstanceOf(TableScan.class, result, "Project must be eliminated for a single-table query");
+        assertEquals(List.of("service", "amount", "tax"), scan.requestedColumns());
     }
 
     @Test
@@ -69,7 +80,7 @@ class PushProjectIntoScanTest {
                 List.of(new JoinKey("customer_id", "id")), JoinType.INNER);
         LogicalPlan plan = new Project(
                 new Limit(new Sort(join, List.of(new SortKey("b.region", false))), 5),
-                List.of("a.service", "b.region"));
+                List.of("a.service", "b.region"), List.of());
 
         LogicalPlan result = new PushProjectIntoScan().apply(plan);
 
@@ -88,7 +99,7 @@ class PushProjectIntoScanTest {
                 List.of(new JoinKey("customer_id", "id")), JoinType.INNER);
         LogicalPlan plan = new Project(
                 new Aggregate(join, List.of("a.region"), List.of(new AggregateSpec("b.amount", AggregateFunction.SUM, "total"))),
-                List.of()); // SqlQueryTranslator leaves columns() empty once aggregating, join or not
+                List.of(), List.of()); // SqlQueryTranslator leaves columns() empty once aggregating, join or not
 
         LogicalPlan result = new PushProjectIntoScan().apply(plan);
 

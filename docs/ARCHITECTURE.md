@@ -401,10 +401,11 @@ get null-padded; a condition on the preserved side works normally), a
 wholly uncorrelated `EXISTS`/`NOT EXISTS`
 with no shared column to any outer table at all (`HashJoinOperator`
 always needs at least one key), a scalar subquery with its own `JOIN`
-or `GROUP BY` inside it, computed
-`SELECT` expressions (every item must be a bare column or one of the
-five aggregate functions — no `a + b`, no `CASE`, no scalar functions),
-window functions, and generic `NOT`/`IS NULL` (`Predicate` has
+or `GROUP BY` inside it, a computed
+`SELECT` expression combined with `GROUP BY`/an aggregate, or used
+inside a `UNION` branch or a derived table (either its inner query or
+the outer query's own computed columns — see the dedicated paragraph
+below), window functions, and generic `NOT`/`IS NULL` (`Predicate` has
 no generic negation by design). `COUNT(*)` specifically is rejected in
 favor of `COUNT(column)` (non-null values of that column), matching
 the aggregate operator's own semantics rather than introducing a
@@ -417,6 +418,44 @@ live-verified against real MinIO too (correlated `EXISTS`/
 `EXISTS` subquery's own filter, `NOT IN`'s NULL-poisoning rule, and a
 group-by-less aggregate scalar subquery over zero matching files),
 same standard.
+
+**Computed `SELECT` expressions** (`a + b AS total`): done, live-verified
+against real MinIO, for a top-level single-table or join query. Arithmetic
+only (`+`/`-`/`*`/`/`, recursively nested, e.g. `(a + b) * 2`) over plain
+columns and numeric literals — no `CASE`, no scalar functions, no string
+concatenation. An alias is required (a computed expression has no natural
+name). `ComputedExpr`/`ComputedColumnSpec` (a small expression tree, not
+a new `LogicalPlan` variant) are evaluated by the new
+`ComputedColumnOperator`, always promoting to `double` regardless of the
+operands' declared types — one simple encoding path, same reasoning
+`DecimalCodec` already uses elsewhere. `NULL` propagates through any
+arithmetic operation exactly like standard SQL (either operand `NULL`
+makes the whole (sub)expression `NULL`); dividing by a non-null zero is a
+genuine runtime error (`ArithmeticException`), never silently `Infinity`/
+`NaN`. Computed columns always print after every plain `SELECT` column,
+regardless of their original position in the `SELECT` list (avoids
+tracking interleaved column order — a named simplification, not an
+oversight) and always force full materialization, bypassing the
+single-table streaming fast paths, the same way `GROUP BY`/`ORDER BY`
+already do. For a single-table query, a computed expression's own operand
+columns are decoded even when neither is otherwise in the plain `SELECT`
+list: `Project` gained a new `extraColumnsNeeded` field (not a new
+`LogicalPlan` variant), unioned into `PushProjectIntoScan`'s existing
+pruning set. A join needs no such change — `PushProjectIntoScan` already
+decodes every column on both sides of a join (see above), so a computed
+expression's operands are always already present. Never combinable with
+`GROUP BY`/an aggregate (rejected at translation time: a computed
+expression's own meaning — "evaluate this row's arithmetic" — and an
+aggregate's — "collapse many rows into one" — don't compose without a
+richer expression language this increment doesn't add). Parsing supports
+this shape anywhere any other `SELECT` item is accepted (including inside
+a `UNION` branch or a derived table's inner/outer query), but execution is
+deliberately narrower: those three shapes reject a non-empty
+`computedColumns` with a clear error at execution time rather than
+silently dropping it — a named scope boundary for this increment, not an
+oversight, the same "parses structurally, rejected at the layer that
+actually executes it" pattern a scalar subquery's own shape restrictions
+already use.
 
 **`UNION`/`UNION ALL`**: done, live-verified against real MinIO.
 `SqlQueryTranslator.translateAny` is the dedicated UNION-aware entry

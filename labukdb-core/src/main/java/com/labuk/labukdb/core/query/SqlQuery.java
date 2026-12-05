@@ -1,6 +1,7 @@
 package com.labuk.labukdb.core.query;
 
 import com.labuk.labukdb.core.execution.AggregateSpec;
+import com.labuk.labukdb.core.execution.ComputedColumnSpec;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.SortKey;
 import com.labuk.labukdb.core.planner.ComparisonOp;
@@ -69,11 +70,27 @@ import java.util.List;
  *              {@code JOIN} (on either side) is rejected at translation
  *              time with a clear error, not attempted — see {@code
  *              SqlQueryTranslator}'s own javadoc.
+ * @param computedColumns SQL engine, computed {@code SELECT} expressions
+ *              increment 1: a {@code SELECT} item that's an arithmetic
+ *              expression over columns/numeric literals rather than a
+ *              bare column or aggregate, e.g. {@code a + b AS sum} — see
+ *              {@code execution.ComputedExpr}'s own javadoc for the exact
+ *              grammar supported. Never combined with {@code
+ *              groupByColumns}/{@code aggregates} (rejected at translation
+ *              time). Execution support is deliberately narrower than
+ *              parsing: {@code core.cli.QueryCommand} only wires this up
+ *              for a top-level single-table or join query; a UNION
+ *              branch, a derived table's inner query, or a derived
+ *              table's own outer query all reject a non-empty list here
+ *              with a clear error at execution time instead of silently
+ *              dropping the computed columns — a deliberately narrower
+ *              scope than parsing alone would suggest, not an oversight.
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
                         List<SortKey> orderBy, long limit, List<JoinStep> joins,
-                        List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom) {
+                        List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom,
+                        List<ComputedColumnSpec> computedColumns) {
 
     /**
      * One step of a left-deep join chain: joins the table/alias

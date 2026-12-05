@@ -1,5 +1,6 @@
 package com.labuk.labukdb.core.logical;
 
+import com.labuk.labukdb.core.execution.ComputedColumnOperator;
 import com.labuk.labukdb.core.query.SqlQuery;
 
 import java.util.ArrayList;
@@ -35,7 +36,12 @@ public final class LogicalPlanBuilder {
         if (query.limit() >= 0) {
             plan = new Limit(plan, query.limit());
         }
-        return new Project(plan, query.columns());
+        // SQL engine, computed SELECT expressions increment 1: query.columns()
+        // alone never lists a computed expression's own operand columns --
+        // widen pruning so PushProjectIntoScan still decodes them, even when
+        // none of them is otherwise in the plain SELECT list.
+        List<String> extraColumnsNeeded = List.copyOf(ComputedColumnOperator.operandColumns(query.computedColumns()));
+        return new Project(plan, query.columns(), extraColumnsNeeded);
     }
 
     /**
@@ -100,6 +106,6 @@ public final class LogicalPlanBuilder {
         if (query.limit() >= 0) {
             plan = new Limit(plan, query.limit());
         }
-        return new Project(plan, query.columns());
+        return new Project(plan, query.columns(), List.of());
     }
 }

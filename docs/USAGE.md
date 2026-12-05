@@ -202,7 +202,7 @@ bin/labukdb query --sql "SELECT * FROM logs" --as-of 2026-07-17T00:00:00Z
 **Supported subset:**
 
 ```
-SELECT <col> | <AGGFUNC>(<col>) AS <alias> [, ...]
+SELECT <col> | <AGGFUNC>(<col>) AS <alias> | <arithmetic expr> AS <alias> [, ...]
 FROM <table>
 [[INNER|LEFT|RIGHT|FULL] JOIN <table> ON <col> = <col> [AND ...]] [, ...]
 [WHERE <predicate>]
@@ -216,6 +216,16 @@ FROM <table>
 - Aggregate functions: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` — an aggregate
   `SELECT` item **requires an alias** (`COUNT(amount) AS cnt`, not bare
   `COUNT(amount)`).
+- A computed `SELECT` expression (`amount + tax AS total`) — arithmetic
+  only (`+`/`-`/`*`/`/`, recursively nested, e.g. `(amount + tax) * 2`)
+  over plain columns and numeric literals, always evaluated as `DOUBLE`.
+  Also **requires an alias**. `NULL` propagates through the expression
+  (either operand `NULL` makes the whole result `NULL`); dividing by a
+  non-null zero is a runtime error, not `Infinity`/`NaN`. Computed
+  columns print after every plain column regardless of their position in
+  the `SELECT` list, and can't be combined with `GROUP BY`/an aggregate.
+  Not yet supported inside a `UNION` branch or a derived table's
+  inner/outer query (rejected with a clear error).
 - A plain `SELECT`+`WHERE` (no `GROUP BY`/aggregates/`ORDER BY`/`LIMIT`)
   streams results per-file as it reads them. Anything needing `GROUP BY`/
   `ORDER BY`/`LIMIT` is answered by `CombinedQueryExecutor` — every
@@ -281,6 +291,7 @@ short-circuit the whole outer query to zero rows, same as any other
 | `CROSS`/`NATURAL` join, non-equi `ON` conditions | not implemented yet |
 | A `WHERE` condition on the non-preserved side of `LEFT`/`RIGHT`, or on either side of `FULL` | pre-filtering it before the join would silently change which rows get null-padded — a condition on the preserved side is fine |
 | `COUNT(*)` | matches `AggregateOperator`'s pre-existing `COUNT(column)`-only semantics (non-null values of a named column) |
+| A computed `SELECT` expression combined with `GROUP BY`/an aggregate, or used inside a `UNION` branch or a derived table | not implemented yet |
 | `IN` combined with `AND`/`OR` **without parentheses** | see below |
 
 **`IN` must be parenthesized when combined with `AND`/`OR`.** Confirmed

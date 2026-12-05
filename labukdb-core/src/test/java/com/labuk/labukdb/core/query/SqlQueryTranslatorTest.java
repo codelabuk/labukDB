@@ -2,6 +2,9 @@ package com.labuk.labukdb.core.query;
 
 import com.labuk.labukdb.core.execution.AggregateFunction;
 import com.labuk.labukdb.core.execution.AggregateSpec;
+import com.labuk.labukdb.core.execution.ArithmeticOp;
+import com.labuk.labukdb.core.execution.ComputedColumnSpec;
+import com.labuk.labukdb.core.execution.ComputedExpr;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.SortKey;
 import com.labuk.labukdb.core.planner.ComparisonOp;
@@ -756,5 +759,70 @@ class SqlQueryTranslatorTest {
                 () -> SqlQueryTranslator.translate(
                         "SELECT a.x FROM t a JOIN (SELECT y FROM u) b ON a.x = b.y"));
         assertTrue(thrown.getMessage().contains("subquery"), thrown.getMessage());
+    }
+
+    // SQL engine, computed SELECT expressions increment 1.
+
+    @Test
+    void computedExpression_plainAddition_parsesIntoComputedColumns() {
+        SqlQuery query = SqlQueryTranslator.translate("SELECT service, amount + tax AS total FROM logs");
+
+        assertEquals(List.of("service"), query.columns());
+        assertEquals(1, query.computedColumns().size());
+        ComputedColumnSpec spec = query.computedColumns().get(0);
+        assertEquals("total", spec.outputName());
+        assertEquals(new ComputedExpr.BinaryOp(new ComputedExpr.ColumnRef("amount"), ArithmeticOp.ADD,
+                new ComputedExpr.ColumnRef("tax")), spec.expr());
+    }
+
+    @Test
+    void computedExpression_nestedArithmetic_buildsARealTreeNotFlattened() {
+        SqlQuery query = SqlQueryTranslator.translate("SELECT (amount + tax) * 2 AS doubled FROM logs");
+
+        ComputedColumnSpec spec = query.computedColumns().get(0);
+        ComputedExpr expected = new ComputedExpr.BinaryOp(
+                new ComputedExpr.BinaryOp(new ComputedExpr.ColumnRef("amount"), ArithmeticOp.ADD, new ComputedExpr.ColumnRef("tax")),
+                ArithmeticOp.MULTIPLY, new ComputedExpr.NumberLiteral(2));
+        assertEquals(expected, spec.expr());
+    }
+
+    @Test
+    void computedExpression_withoutAlias_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT amount + tax FROM logs"));
+        assertTrue(thrown.getMessage().contains("alias"), thrown.getMessage());
+    }
+
+    @Test
+    void computedExpression_combinedWithGroupBy_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT level, SUM(amount) AS total, amount + 1 AS x FROM logs GROUP BY level"));
+        assertTrue(thrown.getMessage().contains("GROUP BY") || thrown.getMessage().contains("aggregate"), thrown.getMessage());
+    }
+
+    @Test
+    void computedExpression_inJoin_qualifiesOperandColumnsLikeAnyOtherColumnReference() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a.service, a.amount + b.tax AS total FROM orders a JOIN customers b ON a.customer_id = b.id");
+
+        assertEquals(List.of("a.service"), query.columns());
+        ComputedColumnSpec spec = query.computedColumns().get(0);
+        assertEquals(new ComputedExpr.BinaryOp(new ComputedExpr.ColumnRef("a.amount"), ArithmeticOp.ADD,
+                new ComputedExpr.ColumnRef("b.tax")), spec.expr());
+    }
+
+    @Test
+    void computedExpression_unqualifiedColumnInJoin_rejectedByExistingQualificationCheck() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate(
+                        "SELECT a.service, amount + b.tax AS total FROM orders a JOIN customers b ON a.customer_id = b.id"));
+        assertNotNull(thrown.getMessage());
+    }
+
+    @Test
+    void computedExpression_unsupportedShape_scalarFunctionInsideArithmetic_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT ABS(amount) + 1 AS x FROM logs"));
+        assertNotNull(thrown.getMessage());
     }
 }

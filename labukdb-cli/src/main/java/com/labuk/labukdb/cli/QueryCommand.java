@@ -5,6 +5,9 @@ import com.labuk.labukdb.core.decode.ParquetToArrowReader;
 import com.labuk.labukdb.core.execution.AggregateOperator;
 import com.labuk.labukdb.core.execution.AggregateSpec;
 import com.labuk.labukdb.core.execution.CombinedQueryExecutor;
+import com.labuk.labukdb.core.execution.ComputedColumnOperator;
+import com.labuk.labukdb.core.execution.ComputedColumnSpec;
+import com.labuk.labukdb.core.execution.ComputedExpr;
 import com.labuk.labukdb.core.execution.FileScan;
 import com.labuk.labukdb.core.execution.HashJoinOperator;
 import com.labuk.labukdb.core.execution.JoinType;
@@ -181,7 +184,8 @@ final class QueryCommand {
                 return;
             }
 
-            if (resolved.needsCombine()) {
+            boolean hasComputedColumns = !query.computedColumns().isEmpty();
+            if (resolved.needsCombine() || hasComputedColumns) {
                 List<String> groupByColumns = resolved.aggregate() != null
                         ? resolved.aggregate().groupByColumns() : List.of();
                 List<AggregateSpec> aggregates = resolved.aggregate() != null
@@ -189,12 +193,21 @@ final class QueryCommand {
                 List<SortKey> sortKeys = resolved.sort() != null ? resolved.sort().sortKeys() : List.of();
                 long limitValue = resolved.limit() != null ? resolved.limit().limit() : -1;
 
-                try (VectorSchemaRoot result = new CombinedQueryExecutor().execute(resolved.files(),
+                try (VectorSchemaRoot combined = new CombinedQueryExecutor().execute(resolved.files(),
                         resolved.columns(), groupByColumns, aggregates, sortKeys, limitValue, allocator)) {
-                    printHeader(result);
-                    printRows(result, result.getRowCount());
-                    System.out.println();
-                    System.out.println(result.getRowCount() + " row(s)");
+                    VectorSchemaRoot result = hasComputedColumns
+                            ? new ComputedColumnOperator().project(combined, query.columns(), query.computedColumns(), allocator)
+                            : combined;
+                    try {
+                        printHeader(result);
+                        printRows(result, result.getRowCount());
+                        System.out.println();
+                        System.out.println(result.getRowCount() + " row(s)");
+                    } finally {
+                        if (hasComputedColumns) {
+                            result.close();
+                        }
+                    }
                 }
             } else if (resolved.hasLimitOnly()) {
                 // SQL engine Phase 2: no ORDER BY/GROUP BY, so "any N matching
@@ -309,6 +322,7 @@ final class QueryCommand {
         List<String> finalGroupBy = query.groupByColumns();
         List<AggregateSpec> finalAggregates = query.aggregates();
         List<SortKey> finalOrderBy = query.orderBy();
+        List<ComputedColumnSpec> finalComputedColumns = query.computedColumns();
         String finalBaseAlias = query.baseAlias();
         if (newSteps.isEmpty()) {
             // This query only took the alias-qualified, join-shaped
@@ -331,15 +345,30 @@ final class QueryCommand {
             finalOrderBy = query.orderBy().stream()
                     .map(k -> new SortKey(stripAlias(k.column()), k.ascending()))
                     .toList();
+            finalComputedColumns = query.computedColumns().stream()
+                    .map(c -> new ComputedColumnSpec(stripComputedExpr(c.expr()), c.outputName()))
+                    .toList();
             finalBaseAlias = null;
         }
 
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
-                finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom()));
+                finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom(),
+                finalComputedColumns));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
         return qualifiedNames.stream().map(QueryCommand::stripAlias).toList();
+    }
+
+    /** Mirrors {@link #stripAliases} for a computed expression's own column references -- same "this query fell back to the single-table path" boundary. */
+    private static ComputedExpr stripComputedExpr(ComputedExpr expr) {
+        if (expr instanceof ComputedExpr.ColumnRef ref) {
+            return new ComputedExpr.ColumnRef(stripAlias(ref.columnName()));
+        }
+        if (expr instanceof ComputedExpr.BinaryOp binary) {
+            return new ComputedExpr.BinaryOp(stripComputedExpr(binary.left()), binary.op(), stripComputedExpr(binary.right()));
+        }
+        return expr;
     }
 
     private static String stripAlias(String qualifiedName) {
@@ -597,15 +626,27 @@ final class QueryCommand {
 
             // An aggregate's own output (groupByColumns ++ aggregate
             // outputs) is already the final shape -- same reasoning as
-            // the single-table path, so this zero-copy trim only runs
-            // when nothing aggregated the join chain's wider combined columns.
-            VectorSchemaRoot toPrint = execution.aggregate() == null
-                    ? new VectorSchemaRoot(query.columns().stream().map(current::getVector).toList())
-                    : current;
-            printHeader(toPrint);
-            printRows(toPrint, toPrint.getRowCount());
-            System.out.println();
-            System.out.println(toPrint.getRowCount() + " row(s)");
+            // the single-table path, so this zero-copy trim (or, with a
+            // computed SELECT expression, the real compute-and-trim via
+            // ComputedColumnOperator) only runs when nothing aggregated
+            // the join chain's wider combined columns -- translation time
+            // already rejects combining a computed expression with an
+            // aggregate, so these two branches never compete.
+            boolean hasComputedColumns = !query.computedColumns().isEmpty();
+            VectorSchemaRoot toPrint = execution.aggregate() != null ? current
+                    : hasComputedColumns
+                        ? new ComputedColumnOperator().project(current, query.columns(), query.computedColumns(), allocator)
+                        : new VectorSchemaRoot(query.columns().stream().map(current::getVector).toList());
+            try {
+                printHeader(toPrint);
+                printRows(toPrint, toPrint.getRowCount());
+                System.out.println();
+                System.out.println(toPrint.getRowCount() + " row(s)");
+            } finally {
+                if (hasComputedColumns) {
+                    toPrint.close();
+                }
+            }
         } finally {
             current.close();
         }
@@ -692,6 +733,16 @@ final class QueryCommand {
             return Optional.empty();
         }
         SqlQuery query = resolvedQuery.get();
+        // SQL engine, computed SELECT expressions increment 1: parsing
+        // supports this shape anywhere a SELECT item is accepted, but
+        // execution is deliberately narrower -- a UNION branch or a
+        // derived table's inner query (both reach this same method) reject
+        // a computed expression with a clear error rather than silently
+        // dropping it, instead of being wired up in this increment.
+        if (!query.computedColumns().isEmpty()) {
+            throw new IllegalArgumentException("A computed SELECT expression inside a UNION branch or a "
+                    + "derived table's inner query is not supported yet: " + query.table());
+        }
         LogicalPlan plan = RuleBasedOptimizer.DEFAULT.optimize(LogicalPlanBuilder.build(query));
 
         if (!query.joins().isEmpty()) {
@@ -830,6 +881,14 @@ final class QueryCommand {
      */
     private static void runSqlDerivedTable(SqlQuery query, TableCatalog catalog, CliArgs parsed,
                                               BufferAllocator allocator) throws Exception {
+        // SQL engine, computed SELECT expressions increment 1: the outer
+        // query's own computed columns are also deliberately out of scope
+        // for this increment -- see materializeForUnion's own guard for
+        // the inner query's half of this same boundary.
+        if (!query.computedColumns().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "A computed SELECT expression in a derived table's outer query is not supported yet: " + query.baseAlias());
+        }
         Optional<VectorSchemaRoot> innerResult = materializeForUnion(query.derivedFrom(), catalog, parsed, allocator);
         if (innerResult.isEmpty()) {
             System.out.println("0 row(s)");

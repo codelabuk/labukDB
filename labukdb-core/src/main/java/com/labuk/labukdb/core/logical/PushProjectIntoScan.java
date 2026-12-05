@@ -56,6 +56,12 @@ public final class PushProjectIntoScan implements OptimizerRule {
             }
         } else {
             needed.addAll(project.columns());
+            // SQL engine, computed SELECT expressions increment 1: a
+            // computed expression's own operand columns are never in
+            // project.columns() itself (that only ever lists the plain
+            // SELECT columns) -- union them in too, so the reader still
+            // decodes them even when none is otherwise selected.
+            needed.addAll(project.extraColumnsNeeded());
             Sort sort = findSort(project.input());
             if (sort != null) {
                 for (SortKey key : sort.sortKeys()) {
@@ -66,7 +72,7 @@ public final class PushProjectIntoScan implements OptimizerRule {
 
         LogicalPlan rewrittenInput = pushInto(project.input(), List.copyOf(needed));
         if (aggregate == null && containsJoin(rewrittenInput)) {
-            return new Project(rewrittenInput, project.columns());
+            return new Project(rewrittenInput, project.columns(), project.extraColumnsNeeded());
         }
         return rewrittenInput;
     }

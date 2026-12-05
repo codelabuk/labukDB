@@ -39,7 +39,7 @@ public final class PushFilterIntoScan implements OptimizerRule {
             return new Limit(apply(limit.input()), limit.limit());
         }
         if (plan instanceof Project project) {
-            return new Project(apply(project.input()), project.columns());
+            return new Project(apply(project.input()), project.columns(), project.extraColumnsNeeded());
         }
         if (plan instanceof Join join) {
             // Each side's own Filter already sits directly on its own TableScan
