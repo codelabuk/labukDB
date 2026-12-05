@@ -75,7 +75,7 @@ public final class OperatorBenchmark {
 
             long start = System.nanoTime();
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
-                    left, List.of("key"), "a", right, List.of("key"), "b", false, allocator)) {
+                    left, List.of("key"), "a", right, List.of("key"), "b", false, List.of(), allocator)) {
                 long elapsedMs = (System.nanoTime() - start) / 1_000_000;
                 System.out.printf("HashJoinOperator  rows=%,d (1:1)    -> %,d ms (%,d result rows)%n",
                         rows, elapsedMs, result.getRowCount());

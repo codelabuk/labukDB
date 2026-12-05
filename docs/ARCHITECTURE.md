@@ -294,7 +294,7 @@ REST-catalog Iceberg alike.
 **Supported today**: `SELECT <col> | <AGGFUNC>(<col>) AS <alias> FROM
 <table> [WHERE ...] [GROUP BY ...] [ORDER BY ...] [LIMIT n]`, with
 `=`/`!=`/`<`/`<=`/`>`/`>=`/`IN`/`LIKE`/`AND`/`OR` predicates and
-`COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates — and equi-joins across any
+`COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates — and joins across any
 number of tables, `INNER`/`LEFT`/`RIGHT`/`FULL`, each resolved as a
 left-deep chain, including combined with `GROUP BY`/`ORDER BY`/`LIMIT`
 on the joined result. Every column reference must be table-qualified
@@ -308,6 +308,28 @@ byte-size heuristic, not real cardinality-based costing); `LEFT`/
 (`RIGHT` itself is resolved by delegating to the `LEFT` implementation
 with every argument swapped, inside `HashJoinOperator` — the tree never
 needs to represent it specially).
+
+**Non-equi `ON` conditions**: done, live-verified against real MinIO.
+`ON` may AND-combine a non-equi comparison (`!=`/`<`/`<=`/`>`/`>=`)
+alongside its equi key(s) — e.g. `ON a.id = b.id AND a.amount >
+b.threshold`. At least one equi comparison is still required in every
+step's `ON`: `HashJoinOperator` only ever builds a hash index from an
+equi key, with no nested-loop fallback, so a purely non-equi `ON` (zero
+equi conditions) is rejected at translation time with a clear error.
+A non-equi condition is never pushed into file-stats pruning (it
+compares two columns, not a column against a constant, so none of the
+existing `Predicate`-shaped range-pruning machinery applies to it) —
+`HashJoinOperator` evaluates it directly against each equi-matched
+candidate pair, immediately after the hash probe and before any
+type-specific emission decision. Treating a residual-failing candidate
+exactly like "no hash match at all" (rather than adding new per-type
+logic) is what makes this fall correctly out of every existing branch:
+`INNER` drops it, `LEFT`/`FULL` null-pad and preserve the probe row,
+`FULL`'s second unmatched-build-side pass still picks up a build row
+whose every candidate failed the residual, and `RIGHT`'s delegation to
+`LEFT` swaps each residual's two columns and flips its operator
+alongside the usual root/key/alias swap (`a.x > b.y`, read with the
+sides reversed, is `b.y < a.x`, not `b.y > a.x`).
 
 `IN (SELECT ...)`, `NOT IN (SELECT ...)`, `EXISTS (SELECT ...)`, and
 `NOT EXISTS (SELECT ...)` are decorrelated at translation time into an
@@ -367,7 +389,9 @@ are `NULL` and correctly short-circuit the outer query to zero rows via
 the same path any other `NULL` scalar subquery result already uses.
 
 **Not supported**, stated as current scope boundaries: `CROSS`/
-`NATURAL` joins, non-equi join conditions, cost-based join *order*
+`NATURAL` joins, a purely non-equi `ON` with zero equi keys at all
+(a non-equi condition AND-combined alongside at least one equi key
+*is* supported — see above), cost-based join *order*
 (which tables join first is exactly what the SQL text said, never
 reordered — only the build/probe *side* within an already-fixed step
 is heuristic), a `WHERE` condition on the non-preserved side of

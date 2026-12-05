@@ -109,9 +109,18 @@ public record SqlQuery(String table, String baseAlias, List<String> columns, Pre
      * anything downstream of {@code core.cli.QueryCommand.resolveScalarSubqueries}
      * sees this record, same convention as {@link SqlQuery#scalarSubqueries()}.
      */
+    /**
+     * @param residualConditions non-equi {@code ON} conditions (e.g.
+     *              {@code a.amount > b.threshold}) AND-combined with
+     *              {@code keys} — see {@link JoinResidualCondition}'s own
+     *              javadoc. Always empty for a {@code SEMI}/{@code ANTI}/
+     *              {@code NOT_IN} step (an {@code IN}/{@code EXISTS}
+     *              subquery's correlation is always a plain equality).
+     */
     public record JoinStep(JoinType type, String rightTable, String rightAlias,
                             List<JoinKeyPair> keys, Predicate rightPredicate,
-                            List<ScalarSubquery> scalarSubqueries) {
+                            List<ScalarSubquery> scalarSubqueries,
+                            List<JoinResidualCondition> residualConditions) {
     }
 
     /**
@@ -127,6 +136,26 @@ public record SqlQuery(String table, String baseAlias, List<String> columns, Pre
      * core.execution.HashJoinOperator} actually looks up.
      */
     public record JoinKeyPair(String leftTableAlias, String leftColumn, String rightColumn) {
+    }
+
+    /**
+     * One {@code ON a.x OP b.y} non-equi comparison (SQL engine Phase 3,
+     * non-equi increment) — {@code <}/{@code <=}/{@code >}/{@code >=}/
+     * {@code !=}, AND-combined alongside at least one {@link JoinKeyPair}
+     * equality in the same {@code ON} clause (a purely non-equi {@code ON},
+     * with zero equi conditions, is rejected at translation time — {@code
+     * core.execution.HashJoinOperator} has no nested-loop fallback, only
+     * ever a hash probe). Same alias convention as {@code JoinKeyPair}:
+     * {@code rightColumn} is always bare (this step's new table); {@code
+     * leftColumn} is bare too, qualified by {@code leftTableAlias} naming
+     * which already-known table it belongs to. Evaluated by {@code
+     * HashJoinOperator} against each equi-matched candidate pair, after the
+     * hash probe and before any type-specific emission decision — never
+     * pushed into file-stats pruning (it compares two columns, not a
+     * column against a constant, so none of the existing {@code Predicate}-
+     * shaped range-pruning machinery applies to it).
+     */
+    public record JoinResidualCondition(String leftTableAlias, String leftColumn, ComparisonOp op, String rightColumn) {
     }
 
     /**

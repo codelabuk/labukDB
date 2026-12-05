@@ -1,5 +1,6 @@
 package com.labuk.labukdb.core.execution;
 
+import com.labuk.labukdb.core.planner.ComparisonOp;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
@@ -90,15 +91,41 @@ import java.util.Map;
  * itself a previous call's already-renamed combined output (see {@code
  * core.logical.LogicalPlanBuilder}'s own javadoc for the bare-vs-
  * qualified key-name convention this pairs with).
+ *
+ * <b>Non-equi {@code ON} conditions (SQL engine Phase 3, non-equi
+ * increment):</b> {@code residuals} is evaluated against every candidate
+ * pair the equi-{@code keys} hash probe already found, immediately after
+ * that lookup and before any type-specific emission decision — a
+ * candidate whose equi keys matched but whose residuals didn't is simply
+ * removed from {@code matches} ({@code null}/empty is treated exactly
+ * like "no hash match at all," so every existing per-type branch below
+ * — {@code INNER} drop, {@code LEFT}/{@code FULL} null-pad-and-preserve,
+ * {@code SEMI}/{@code ANTI}/{@code NOT_IN}'s own existence check, {@code
+ * FULL}'s second unmatched-build-side pass — already handles it
+ * correctly with no new per-type logic). At least one equi key pair is
+ * still always required ({@code HashJoinOperator} has no nested-loop
+ * fallback); a purely non-equi {@code ON} (zero equi conditions) is
+ * rejected at translation time instead (see {@code
+ * core.query.SqlQueryTranslator}). {@code residuals} is always empty for
+ * {@code SEMI}/{@code ANTI}/{@code NOT_IN} (an {@code IN}/{@code EXISTS}
+ * subquery's correlation is always a plain equality, see that
+ * translator's own javadoc), so this adds no behavior there.
  */
 public final class HashJoinOperator {
 
     public VectorSchemaRoot join(JoinType type,
                                   VectorSchemaRoot left, List<String> leftKeys, String leftAlias,
                                   VectorSchemaRoot right, List<String> rightKeys, String rightAlias,
-                                  boolean buildFromLeft, BufferAllocator allocator) {
+                                  boolean buildFromLeft, List<ResidualCondition> residuals, BufferAllocator allocator) {
         if (type == JoinType.RIGHT) {
-            return join(JoinType.LEFT, right, rightKeys, rightAlias, left, leftKeys, leftAlias, false, allocator);
+            // residuals are directional (leftColumn OP rightColumn) -- when
+            // left/right swap for the LEFT delegation below, each residual's
+            // two columns must swap too, AND its operator must flip (a.x >
+            // b.y, read with the sides reversed, is b.y < a.x, not b.y > a.x).
+            List<ResidualCondition> swappedResiduals = residuals.stream()
+                    .map(r -> new ResidualCondition(r.rightColumn(), flip(r.op()), r.leftColumn()))
+                    .toList();
+            return join(JoinType.LEFT, right, rightKeys, rightAlias, left, leftKeys, leftAlias, false, swappedResiduals, allocator);
         }
         if (leftKeys.isEmpty() || leftKeys.size() != rightKeys.size()) {
             throw new IllegalArgumentException("Join requires at least one key pair, with equal counts on each side");
@@ -200,6 +227,18 @@ public final class HashJoinOperator {
             } else {
                 List<Object> key = keyTuple(probeKeyVectors, p);
                 matches = key == null ? null : boxedIndex.get(key);
+            }
+
+            if (matches != null && !residuals.isEmpty()) {
+                List<Integer> residualMatches = new ArrayList<>();
+                for (int buildMatchRow : matches) {
+                    int leftRow = buildIsRight ? p : buildMatchRow;
+                    int rightRow = buildIsRight ? buildMatchRow : p;
+                    if (residualsSatisfied(residuals, left, leftRow, right, rightRow)) {
+                        residualMatches.add(buildMatchRow);
+                    }
+                }
+                matches = residualMatches.isEmpty() ? null : residualMatches;
             }
 
             if (matches == null) {
@@ -309,6 +348,65 @@ public final class HashJoinOperator {
             copyValue(v, rightRow, result.getVector(col++), outRow);
         }
         return outRow + 1;
+    }
+
+    /**
+     * One candidate pair, already equi-matched by the hash probe -- every
+     * {@code residuals} entry must also hold, same {@code AND} semantics
+     * {@code ON a.x = b.y AND a.amt > b.threshold} already implies. A
+     * {@code NULL} on either side of any residual comparison never
+     * satisfies it, standard SQL comparison-with-NULL semantics (same rule
+     * {@code PredicateFilterOperator}/{@code decode.GroupPredicateEvaluator}
+     * already apply).
+     */
+    private boolean residualsSatisfied(List<ResidualCondition> residuals, VectorSchemaRoot left, int leftRow,
+                                        VectorSchemaRoot right, int rightRow) {
+        for (ResidualCondition residual : residuals) {
+            FieldVector leftVector = left.getVector(residual.leftColumn());
+            FieldVector rightVector = right.getVector(residual.rightColumn());
+            if (leftVector.isNull(leftRow) || rightVector.isNull(rightRow)) {
+                return false;
+            }
+            int cmp = compareBoxed(getValue(leftVector, leftRow), getValue(rightVector, rightRow), residual);
+            boolean satisfied = switch (residual.op()) {
+                case EQ -> cmp == 0;
+                case NEQ -> cmp != 0;
+                case LT -> cmp < 0;
+                case LTE -> cmp <= 0;
+                case GT -> cmp > 0;
+                case GTE -> cmp >= 0;
+            };
+            if (!satisfied) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Same boxed-value comparison scope as {@link #getValue}'s own type set -- String compared lexicographically, every other supported type numerically. */
+    private int compareBoxed(Object left, Object right, ResidualCondition residual) {
+        if (left instanceof String ls && right instanceof String rs) {
+            return ls.compareTo(rs);
+        }
+        if (left instanceof Boolean lb && right instanceof Boolean rb) {
+            return Boolean.compare(lb, rb);
+        }
+        if (left instanceof Number ln && right instanceof Number rn) {
+            return Double.compare(ln.doubleValue(), rn.doubleValue());
+        }
+        throw new IllegalArgumentException("Residual join condition '" + residual
+                + "' compares incompatible column types: " + left.getClass() + " vs " + right.getClass());
+    }
+
+    private static ComparisonOp flip(ComparisonOp op) {
+        return switch (op) {
+            case EQ -> ComparisonOp.EQ;
+            case NEQ -> ComparisonOp.NEQ;
+            case GT -> ComparisonOp.LT;
+            case GTE -> ComparisonOp.LTE;
+            case LT -> ComparisonOp.GT;
+            case LTE -> ComparisonOp.GTE;
+        };
     }
 
     private static boolean isLongEncodable(FieldVector v) {

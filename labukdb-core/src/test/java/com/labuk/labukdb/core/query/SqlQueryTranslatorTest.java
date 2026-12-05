@@ -257,12 +257,72 @@ class SqlQueryTranslatorTest {
         assertTrue(thrown.getMessage().contains("null-padded") || thrown.getMessage().contains("safely"), thrown.getMessage());
     }
 
+    /** SQL engine Phase 3, non-equi increment: a purely non-equi ON (zero equi keys) is still rejected -- HashJoinOperator has no nested-loop fallback. */
     @Test
-    void nonEquiJoinCondition_rejectedWithClearError() {
+    void purelyNonEquiJoinCondition_rejectedWithClearError() {
         IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
                 () -> SqlQueryTranslator.translate(
                         "SELECT a.x FROM a JOIN b ON a.id > b.id"));
         assertTrue(thrown.getMessage().contains("equality"), thrown.getMessage());
+    }
+
+    @Test
+    void nonEquiJoinCondition_andCombinedWithAnEquiKey_parsesIntoResidualCondition() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a.x FROM a JOIN b ON a.id = b.id AND a.amount > b.threshold");
+
+        SqlQuery.JoinStep step = query.joins().get(0);
+        assertEquals(List.of(new SqlQuery.JoinKeyPair("a", "id", "id")), step.keys());
+        assertEquals(List.of(new SqlQuery.JoinResidualCondition("a", "amount", ComparisonOp.GT, "threshold")),
+                step.residualConditions());
+    }
+
+    @Test
+    void nonEquiJoinCondition_writtenNewTableFirst_isCanonicalizedAndOperatorFlipped() {
+        // Written as "b.threshold < a.amount" -- the new table's column
+        // first -- must still resolve to the same canonical (prior-table-
+        // first) shape as the other-order test above, with the operator
+        // flipped to match (b.threshold < a.amount means a.amount > b.threshold).
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a.x FROM a JOIN b ON a.id = b.id AND b.threshold < a.amount");
+
+        SqlQuery.JoinStep step = query.joins().get(0);
+        assertEquals(List.of(new SqlQuery.JoinResidualCondition("a", "amount", ComparisonOp.GT, "threshold")),
+                step.residualConditions());
+    }
+
+    @Test
+    void multipleNonEquiJoinConditions_allCollectedAlongsideTheEquiKey() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a.x FROM a JOIN b ON a.id = b.id AND a.lo < b.hi AND a.hi >= b.lo");
+
+        SqlQuery.JoinStep step = query.joins().get(0);
+        assertEquals(List.of(new SqlQuery.JoinKeyPair("a", "id", "id")), step.keys());
+        assertEquals(List.of(
+                new SqlQuery.JoinResidualCondition("a", "lo", ComparisonOp.LT, "hi"),
+                new SqlQuery.JoinResidualCondition("a", "hi", ComparisonOp.GTE, "lo")
+        ), step.residualConditions());
+    }
+
+    @Test
+    void nonEquiNotEqualsJoinCondition_parsesIntoResidualCondition() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a.x FROM a JOIN b ON a.id = b.id AND a.region != b.region");
+
+        SqlQuery.JoinStep step = query.joins().get(0);
+        assertEquals(List.of(new SqlQuery.JoinResidualCondition("a", "region", ComparisonOp.NEQ, "region")),
+                step.residualConditions());
+    }
+
+    @Test
+    void nonEquiJoinCondition_onAThreeWayChainsSecondStep_keysAgainstAnEarlierTable() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a.x FROM a JOIN b ON a.id = b.a_id "
+                        + "JOIN c ON c.b_id = b.id AND a.lo < c.hi");
+
+        SqlQuery.JoinStep second = query.joins().get(1);
+        assertEquals(List.of(new SqlQuery.JoinResidualCondition("a", "lo", ComparisonOp.LT, "hi")),
+                second.residualConditions());
     }
 
     @Test

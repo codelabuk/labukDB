@@ -9,6 +9,7 @@ import com.labuk.labukdb.core.execution.FileScan;
 import com.labuk.labukdb.core.execution.HashJoinOperator;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.PredicateFilterOperator;
+import com.labuk.labukdb.core.execution.ResidualCondition;
 import com.labuk.labukdb.core.execution.RowDeduplicator;
 import com.labuk.labukdb.core.execution.SortKey;
 import com.labuk.labukdb.core.execution.SortLimitOperator;
@@ -294,7 +295,7 @@ final class QueryCommand {
             Predicate newRightPredicate = stepExtra == null ? step.rightPredicate()
                     : step.rightPredicate() == null ? stepExtra : Predicate.and(step.rightPredicate(), stepExtra);
             newSteps.add(new SqlQuery.JoinStep(step.type(), step.rightTable(), step.rightAlias(), step.keys(),
-                    newRightPredicate, List.of()));
+                    newRightPredicate, List.of(), step.residualConditions()));
         }
 
         if (!extraPerAlias.isEmpty()) {
@@ -500,6 +501,27 @@ final class QueryCommand {
      * own vectors — never closed itself, since it shares (not copies)
      * that root's buffers, which the surrounding {@code finally} closes.
      */
+    /**
+     * Resolves one {@link SqlQuery.JoinStep}'s {@code residualConditions()}
+     * (SQL engine Phase 3, non-equi increment) into {@link
+     * HashJoinOperator}-ready {@link ResidualCondition}s — same bare-vs-
+     * alias-qualified {@code leftColumn} resolution {@code
+     * core.logical.LogicalPlanBuilder} already applies to equi {@code
+     * keys()} (see that class's own javadoc): bare for this chain's very
+     * first step ({@code stepIndex == 0}, the base table hasn't been
+     * through any join yet), alias-qualified for every later one (an
+     * earlier step's {@code HashJoinOperator} output is already
+     * alias-prefixed). {@code rightColumn} is always bare already — this
+     * step's own new table has never been joined before.
+     */
+    private static List<ResidualCondition> resolveResiduals(SqlQuery.JoinStep step, int stepIndex) {
+        return step.residualConditions().stream()
+                .map(r -> new ResidualCondition(
+                        stepIndex == 0 ? r.leftColumn() : r.leftTableAlias() + "." + r.leftColumn(),
+                        r.op(), r.rightColumn()))
+                .toList();
+    }
+
     private static void runSqlJoin(SqlQuery query, LogicalPlan plan, TableCatalog catalog, CliArgs parsed,
                                      BufferAllocator allocator) throws Exception {
         List<ResolvedTable> tables = new ArrayList<>();
@@ -550,7 +572,7 @@ final class QueryCommand {
                     VectorSchemaRoot joined = new HashJoinOperator().join(step.type(),
                             current, step.leftKeys(), currentAlias,
                             newTableRoot, step.rightKeys(), sqlStep.rightAlias(),
-                            buildFromLeft, allocator);
+                            buildFromLeft, resolveResiduals(sqlStep, i), allocator);
                     current.close();
                     current = joined;
                     currentAlias = null; // every later step's accumulated side is already alias-qualified
@@ -732,7 +754,7 @@ final class QueryCommand {
                     VectorSchemaRoot joined = new HashJoinOperator().join(step.type(),
                             current, step.leftKeys(), currentAlias,
                             newTableRoot, step.rightKeys(), sqlStep.rightAlias(),
-                            buildFromLeft, allocator);
+                            buildFromLeft, resolveResiduals(sqlStep, i), allocator);
                     current.close();
                     current = joined;
                     currentAlias = null;

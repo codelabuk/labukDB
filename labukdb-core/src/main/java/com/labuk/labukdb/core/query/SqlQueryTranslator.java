@@ -133,18 +133,30 @@ import java.util.Set;
  *
  * <b>{@code JOIN}, SQL engine Phase 3 — {@code INNER}/{@code LEFT}/
  * {@code RIGHT}/{@code FULL}, any number of tables:</b> {@code ON} must
- * be one or more {@code AND}-combined column-to-column equalities (no
- * non-equi conditions) relating the step's new table to some
- * already-joined one; every column referenced anywhere ({@code SELECT}/
- * {@code WHERE}/{@code ON}/{@code GROUP BY}/{@code ORDER BY}/an
- * aggregate's column argument) must be table-qualified. {@code GROUP BY}/
- * aggregates/{@code ORDER BY}/{@code LIMIT} combined with a join run
- * exactly like the single-table path — {@code AggregateOperator}/
- * {@code SortLimitOperator} on the join's combined output, unchanged.
- * Still no {@code CROSS}/{@code NATURAL}/{@code SEMI} joins, no non-equi
- * conditions, no cost-based *join order* (build/probe *side* selection
- * within an already-fixed {@code INNER} step is a separate, implemented
- * thing — see {@code HashJoinOperator}).
+ * be one or more {@code AND}-combined column-to-column comparisons
+ * relating the step's new table to some already-joined one; every column
+ * referenced anywhere ({@code SELECT}/{@code WHERE}/{@code ON}/
+ * {@code GROUP BY}/{@code ORDER BY}/an aggregate's column argument) must
+ * be table-qualified. {@code GROUP BY}/aggregates/{@code ORDER BY}/
+ * {@code LIMIT} combined with a join run exactly like the single-table
+ * path — {@code AggregateOperator}/{@code SortLimitOperator} on the
+ * join's combined output, unchanged. Still no {@code CROSS}/
+ * {@code NATURAL}/{@code SEMI} joins, no cost-based *join order*
+ * (build/probe *side* selection within an already-fixed {@code INNER}
+ * step is a separate, implemented thing — see {@code HashJoinOperator}).
+ * <p>
+ * <b>Non-equi {@code ON} conditions (SQL engine Phase 3, non-equi
+ * increment):</b> {@code ON} may AND-combine any mix of {@code =} and
+ * {@code !=}/{@code <}/{@code <=}/{@code >}/{@code >=} column-to-column
+ * comparisons — see {@link #splitOnClause}. At least one {@code =}
+ * (equi) comparison is still required in every step's {@code ON}: a
+ * purely non-equi {@code ON} (e.g. {@code ON a.lo < b.hi} alone, no
+ * equi key at all) is rejected with a clear error, since {@code
+ * HashJoinOperator} always needs a hash key to build its index from —
+ * it has no nested-loop join algorithm to fall back to. A non-equi
+ * condition is evaluated against each equi-matched candidate pair by
+ * {@code HashJoinOperator} itself (see that class's own javadoc), never
+ * pushed into file-stats pruning.
  * <p>
  * {@code WHERE} must be per-table-splittable — each top-level {@code
  * AND}-ed condition must reference columns from exactly one joined
@@ -530,9 +542,16 @@ public final class SqlQueryTranslator {
             // Aliases introduced strictly before this step's own new table --
             // base, plus every earlier step's right table.
             Set<String> priorAliases = new LinkedHashSet<>(aliasesInOrder.subList(0, i + 1));
-            List<SqlQuery.JoinKeyPair> keys = toJoinKeys(joins.get(i).getOnExpression(), priorAliases, rightAlias);
+            List<SqlQuery.JoinKeyPair> keys = new ArrayList<>();
+            List<SqlQuery.JoinResidualCondition> residuals = new ArrayList<>();
+            splitOnClause(joins.get(i).getOnExpression(), priorAliases, rightAlias, keys, residuals);
+            if (keys.isEmpty()) {
+                throw new IllegalArgumentException("JOIN ON needs at least one column-to-column equality "
+                        + "(non-equi conditions like '>' may only be AND-combined alongside one, not alone): "
+                        + joins.get(i).getOnExpression());
+            }
             steps.add(new SqlQuery.JoinStep(types.get(i), rightTables.get(i).getName(), rightAlias, keys,
-                    perTablePredicate.get(rightAlias), List.of()));
+                    perTablePredicate.get(rightAlias), List.of(), residuals));
         }
 
         // Every subquery-derived step's own alias must be distinct, both from
@@ -650,42 +669,76 @@ public final class SqlQueryTranslator {
     }
 
     /**
-     * {@code ON a.x = b.y [AND a.y2 = b.y2 ...]} — no non-equi conditions,
-     * no OR. One side of each equality must be {@code rightAlias} (this
-     * step's own new table, bare column name); the other must be one of
-     * {@code priorAliases} (an already-joined table — the base table, or
-     * an earlier step's new table), recorded with its own alias so the
-     * executor knows whether to look that column up by its bare name
-     * (only true for the base table at the very first step) or by its
-     * already-alias-qualified name (every other case — see {@code
-     * QueryCommand.runSqlJoin}'s per-step key resolution).
+     * {@code ON a.x = b.y [AND a.y2 OP b.y2 ...]} — any number of
+     * {@code AND}-combined column-to-column comparisons, no {@code OR}.
+     * An {@code =} comparison is appended to {@code outKeys}; any other
+     * comparison ({@code !=}/{@code <}/{@code <=}/{@code >}/{@code >=} —
+     * SQL engine Phase 3's non-equi increment) is appended to {@code
+     * outResiduals} instead — the caller ({@link #translateJoin}) requires
+     * {@code outKeys} end up non-empty, since {@code
+     * core.execution.HashJoinOperator} always needs at least one equi key
+     * to build its hash index; it has no nested-loop fallback for a purely
+     * non-equi {@code ON}. One side of each comparison must be {@code
+     * rightAlias} (this step's own new table, bare column name); the
+     * other must be one of {@code priorAliases} (an already-joined
+     * table — the base table, or an earlier step's new table), recorded
+     * with its own alias so the executor knows whether to look that
+     * column up by its bare name (only true for the base table at the
+     * very first step) or by its already-alias-qualified name (every
+     * other case — see {@code QueryCommand.runSqlJoin}'s per-step key
+     * resolution). When the comparison's sides are written new-table-first
+     * (e.g. {@code b.y > a.x}), the recorded {@code leftColumn}/{@code
+     * rightColumn} are swapped back to the canonical prior-table-first
+     * order and the operator is flipped to match ({@code b.y > a.x} means
+     * {@code a.x < b.y}), reusing {@link #flip} exactly like {@link
+     * #buildScalarSubquery} already does for its own swapped-operand case.
      */
-    private static List<SqlQuery.JoinKeyPair> toJoinKeys(Expression onExpr, Set<String> priorAliases, String rightAlias) {
+    private static void splitOnClause(Expression onExpr, Set<String> priorAliases, String rightAlias,
+                                       List<SqlQuery.JoinKeyPair> outKeys, List<SqlQuery.JoinResidualCondition> outResiduals) {
         if (onExpr instanceof ParenthesedExpressionList<?> grouped && grouped.size() == 1) {
-            return toJoinKeys(grouped.get(0), priorAliases, rightAlias);
+            splitOnClause(grouped.get(0), priorAliases, rightAlias, outKeys, outResiduals);
+            return;
         }
         if (onExpr instanceof AndExpression and) {
-            List<SqlQuery.JoinKeyPair> result = new ArrayList<>(toJoinKeys(and.getLeftExpression(), priorAliases, rightAlias));
-            result.addAll(toJoinKeys(and.getRightExpression(), priorAliases, rightAlias));
-            return result;
+            splitOnClause(and.getLeftExpression(), priorAliases, rightAlias, outKeys, outResiduals);
+            splitOnClause(and.getRightExpression(), priorAliases, rightAlias, outKeys, outResiduals);
+            return;
         }
-        if (!(onExpr instanceof EqualsTo eq)) {
+        if (!(onExpr instanceof ComparisonOperator cmp)) {
             throw new IllegalArgumentException(
-                    "JOIN ON only supports column-to-column equality (optionally AND-combined): " + onExpr);
+                    "JOIN ON only supports column-to-column comparisons (optionally AND-combined): " + onExpr);
         }
-        if (!(eq.getLeftExpression() instanceof Column leftCol) || !(eq.getRightExpression() instanceof Column rightCol)) {
-            throw new IllegalArgumentException("JOIN ON equality must compare two columns, not a literal: " + eq);
+        if (!(cmp.getLeftExpression() instanceof Column leftCol) || !(cmp.getRightExpression() instanceof Column rightCol)) {
+            throw new IllegalArgumentException("JOIN ON condition must compare two columns, not a literal: " + cmp);
         }
         String leftColTable = leftCol.getTable() == null ? null : leftCol.getTable().getName();
         String rightColTable = rightCol.getTable() == null ? null : rightCol.getTable().getName();
+
+        String priorAlias;
+        String priorColumn;
+        String newColumn;
+        boolean swapped;
         if (priorAliases.contains(leftColTable) && rightAlias.equals(rightColTable)) {
-            return List.of(new SqlQuery.JoinKeyPair(leftColTable, leftCol.getColumnName(), rightCol.getColumnName()));
+            priorAlias = leftColTable;
+            priorColumn = leftCol.getColumnName();
+            newColumn = rightCol.getColumnName();
+            swapped = false;
+        } else if (priorAliases.contains(rightColTable) && rightAlias.equals(leftColTable)) {
+            priorAlias = rightColTable;
+            priorColumn = rightCol.getColumnName();
+            newColumn = leftCol.getColumnName();
+            swapped = true;
+        } else {
+            throw new IllegalArgumentException("JOIN ON columns must relate this step's new table (" + rightAlias
+                    + ") to an already-joined table " + priorAliases + ": " + cmp);
         }
-        if (priorAliases.contains(rightColTable) && rightAlias.equals(leftColTable)) {
-            return List.of(new SqlQuery.JoinKeyPair(rightColTable, rightCol.getColumnName(), leftCol.getColumnName()));
+
+        if (cmp instanceof EqualsTo) {
+            outKeys.add(new SqlQuery.JoinKeyPair(priorAlias, priorColumn, newColumn));
+            return;
         }
-        throw new IllegalArgumentException("JOIN ON columns must relate this step's new table (" + rightAlias
-                + ") to an already-joined table " + priorAliases + ": " + eq);
+        ComparisonOp op = comparisonOpFor(cmp);
+        outResiduals.add(new SqlQuery.JoinResidualCondition(priorAlias, priorColumn, swapped ? flip(op) : op, newColumn));
     }
 
     /**
@@ -954,7 +1007,7 @@ public final class SqlQueryTranslator {
         // from NOT EXISTS's plain ANTI semantics.
         JoinType type = in.isNot() ? JoinType.NOT_IN : JoinType.SEMI;
         return new SqlQuery.JoinStep(type, innerTable.getName(), innerAlias, keys,
-                buildConjunctionPredicate(ownFilterConjuncts), ownScalarSubqueries);
+                buildConjunctionPredicate(ownFilterConjuncts), ownScalarSubqueries, List.of());
     }
 
     /**
@@ -994,7 +1047,7 @@ public final class SqlQueryTranslator {
 
         JoinType type = negated ? JoinType.ANTI : JoinType.SEMI;
         return new SqlQuery.JoinStep(type, innerTable.getName(), innerAlias, keys,
-                buildConjunctionPredicate(ownFilterConjuncts), ownScalarSubqueries);
+                buildConjunctionPredicate(ownFilterConjuncts), ownScalarSubqueries, List.of());
     }
 
     /**

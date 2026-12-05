@@ -1,5 +1,6 @@
 package com.labuk.labukdb.core.execution;
 
+import com.labuk.labukdb.core.planner.ComparisonOp;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
@@ -63,13 +64,55 @@ class HashJoinOperatorTest {
         return root;
     }
 
+    /** Same shape as {@link #ordersBatch}, plus a numeric {@code amount} column -- for non-equi residual-condition tests. */
+    private VectorSchemaRoot ordersWithAmountBatch(long[] customerIds, String[] services, Long[] amounts) {
+        Field customerId = new Field("customer_id", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        Field service = new Field("service", FieldType.nullable(ArrowType.Utf8.INSTANCE), null);
+        Field amount = new Field("amount", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(customerId, service, amount)), allocator);
+        root.allocateNew();
+        BigIntVector idVector = (BigIntVector) root.getVector("customer_id");
+        VarCharVector serviceVector = (VarCharVector) root.getVector("service");
+        BigIntVector amountVector = (BigIntVector) root.getVector("amount");
+        for (int i = 0; i < customerIds.length; i++) {
+            idVector.setSafe(i, customerIds[i]);
+            serviceVector.setSafe(i, services[i].getBytes(StandardCharsets.UTF_8));
+            if (amounts[i] == null) {
+                amountVector.setNull(i);
+            } else {
+                amountVector.setSafe(i, amounts[i]);
+            }
+        }
+        root.setRowCount(customerIds.length);
+        return root;
+    }
+
+    /** Same shape as {@link #customersBatch}, plus a numeric {@code threshold} column -- for non-equi residual-condition tests. */
+    private VectorSchemaRoot customersWithThresholdBatch(long[] ids, String[] regions, long[] thresholds) {
+        Field id = new Field("id", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        Field region = new Field("region", FieldType.nullable(ArrowType.Utf8.INSTANCE), null);
+        Field threshold = new Field("threshold", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(id, region, threshold)), allocator);
+        root.allocateNew();
+        BigIntVector idVector = (BigIntVector) root.getVector("id");
+        VarCharVector regionVector = (VarCharVector) root.getVector("region");
+        BigIntVector thresholdVector = (BigIntVector) root.getVector("threshold");
+        for (int i = 0; i < ids.length; i++) {
+            idVector.setSafe(i, ids[i]);
+            regionVector.setSafe(i, regions[i].getBytes(StandardCharsets.UTF_8));
+            thresholdVector.setSafe(i, thresholds[i]);
+        }
+        root.setRowCount(ids.length);
+        return root;
+    }
+
     @Test
     void matchingRows_combineCorrectly_withAliasPrefixedOutputNames() {
         try (VectorSchemaRoot orders = ordersBatch(new long[] {1, 2}, new String[] {"auth-svc", "payments-svc"});
              VectorSchemaRoot customers = customersBatch(new long[] {1, 2}, new String[] {"us-east", "eu-west"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
 
                 assertEquals(2, result.getRowCount());
                 assertNotNull(result.getVector("a.customer_id"));
@@ -93,7 +136,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1, 2}, new String[] {"us-east", "eu-west"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(1, result.getRowCount(), "customer_id=999 (left) and id=2 (right) have no match -- inner join drops both");
             }
         }
@@ -106,7 +149,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1, 1}, new String[] {"us-east", "us-west"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(2, result.getRowCount(), "a duplicate key on the build side must fan out, not match only the first");
             }
         }
@@ -119,7 +162,7 @@ class HashJoinOperatorTest {
             ((BigIntVector) customers.getVector("id")).setNull(0); // null key, same value otherwise
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(0, result.getRowCount(), "a null join key must never match, even a numerically-equal value");
             }
         }
@@ -143,7 +186,7 @@ class HashJoinOperatorTest {
             right.setRowCount(1);
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
-                    left, List.of("customer_id", "region"), "a", right, List.of("customer_id", "region"), "b", false, a)) {
+                    left, List.of("customer_id", "region"), "a", right, List.of("customer_id", "region"), "b", false, List.of(), a)) {
                 assertEquals(0, result.getRowCount(), "both key columns must match -- id matches but region doesn't");
             }
         }
@@ -155,7 +198,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1}, new String[] {"us-east"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.LEFT,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(2, result.getRowCount(), "LEFT JOIN preserves every left row, matched or not");
 
                 VarCharVector service = (VarCharVector) result.getVector("a.service");
@@ -177,7 +220,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1, 2}, new String[] {"us-east", "eu-west"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.RIGHT,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(2, result.getRowCount(), "RIGHT JOIN preserves every right row -- id=1 (matched) and id=2 (unmatched)");
 
                 VarCharVector region = (VarCharVector) result.getVector("b.region");
@@ -197,7 +240,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1, 2}, new String[] {"us-east", "eu-west"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.FULL,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(3, result.getRowCount(), "1 match + 1 unmatched left + 1 unmatched right");
 
                 BigIntVector leftId = (BigIntVector) result.getVector("a.customer_id");
@@ -221,9 +264,9 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1, 1}, new String[] {"us-east", "us-west"})) {
 
             try (VectorSchemaRoot buildRight = new HashJoinOperator().join(JoinType.INNER,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator);
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator);
                  VectorSchemaRoot buildLeft = new HashJoinOperator().join(JoinType.INNER,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", true, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", true, List.of(), allocator)) {
                 // buildFromLeft only picks which side gets hashed internally -- the
                 // declared left-then-right output order/content must be identical.
                 assertEquals(buildRight.getRowCount(), buildLeft.getRowCount());
@@ -249,7 +292,7 @@ class HashJoinOperatorTest {
             preRenamedOrders.setRowCount(1);
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
-                    preRenamedOrders, List.of("x.customer_id"), null, customers, List.of("id"), "b", false, allocator)) {
+                    preRenamedOrders, List.of("x.customer_id"), null, customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertNotNull(result.getVector("x.customer_id"), "left column name must pass through unchanged, not re-prefixed with \"null.\"");
                 assertNotNull(result.getVector("b.id"));
             }
@@ -266,7 +309,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1, 1}, new String[] {"us-east", "us-west"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.SEMI,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(1, result.getRowCount(), "SEMI never fans out, even on a duplicate build-side key");
                 assertNotNull(result.getVector("a.customer_id"));
                 assertNotNull(result.getVector("a.service"));
@@ -282,7 +325,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1}, new String[] {"us-east"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.SEMI,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(0, result.getRowCount());
             }
         }
@@ -294,7 +337,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1}, new String[] {"us-east"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.ANTI,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(1, result.getRowCount(), "ANTI asserts 'no match' -- the unmatched row qualifies");
                 VarCharVector service = (VarCharVector) result.getVector("a.service");
                 assertEquals("orphan-svc", new String(service.get(0), StandardCharsets.UTF_8));
@@ -308,7 +351,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1, 1}, new String[] {"us-east", "us-west"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.ANTI,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(0, result.getRowCount(), "a match exists -- ANTI's condition fails for this row");
             }
         }
@@ -321,7 +364,7 @@ class HashJoinOperatorTest {
             ((BigIntVector) orders.getVector("customer_id")).setNull(0); // null probe key, same value otherwise
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.SEMI,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(0, result.getRowCount(), "a null join key must never match, standard SQL semantics");
             }
         }
@@ -335,7 +378,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1}, new String[] {"us-east"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.NOT_IN,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(1, result.getRowCount(), "no match, no NULL in the subquery result -- same as ANTI");
             }
         }
@@ -347,7 +390,7 @@ class HashJoinOperatorTest {
              VectorSchemaRoot customers = customersBatch(new long[] {1, 1}, new String[] {"us-east", "us-west"})) {
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.NOT_IN,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(0, result.getRowCount(), "a match exists -- NOT IN's condition fails for this row");
             }
         }
@@ -367,9 +410,116 @@ class HashJoinOperatorTest {
             ((BigIntVector) customers.getVector("id")).setNull(0);
 
             try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.NOT_IN,
-                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, allocator)) {
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, List.of(), allocator)) {
                 assertEquals(0, result.getRowCount(),
                         "a NULL in the subquery's result column poisons NOT IN to UNKNOWN for every non-matching row");
+            }
+        }
+    }
+
+    // --- SQL engine Phase 3, non-equi increment: residual (non-equi ON) conditions ---
+
+    @Test
+    void residualCondition_innerJoin_dropsHashMatchedPairThatFailsIt_keepsTheOneThatPasses() {
+        // Both order rows hash-match customers.id=1; only amount=100 > threshold=50.
+        try (VectorSchemaRoot orders = ordersWithAmountBatch(
+                new long[] {1, 1}, new String[] {"big-svc", "small-svc"}, new Long[] {100L, 5L});
+             VectorSchemaRoot customers = customersWithThresholdBatch(new long[] {1}, new String[] {"us-east"}, new long[] {50})) {
+
+            List<ResidualCondition> residuals = List.of(new ResidualCondition("amount", ComparisonOp.GT, "threshold"));
+            try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, residuals, allocator)) {
+                assertEquals(1, result.getRowCount(), "only the amount=100 row satisfies amount > threshold");
+                VarCharVector service = (VarCharVector) result.getVector("a.service");
+                assertEquals("big-svc", new String(service.get(0), StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+    @Test
+    void residualCondition_leftJoin_everyHashMatchFailsIt_rowStillPreservedNullPadded() {
+        // customer_id=1 hash-matches id=1, but amount=5 > threshold=50 is
+        // false -- LEFT JOIN must treat this exactly like no hash match at
+        // all: the left row is preserved, right columns null, not dropped.
+        try (VectorSchemaRoot orders = ordersWithAmountBatch(new long[] {1}, new String[] {"small-svc"}, new Long[] {5L});
+             VectorSchemaRoot customers = customersWithThresholdBatch(new long[] {1}, new String[] {"us-east"}, new long[] {50})) {
+
+            List<ResidualCondition> residuals = List.of(new ResidualCondition("amount", ComparisonOp.GT, "threshold"));
+            try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.LEFT,
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, residuals, allocator)) {
+                assertEquals(1, result.getRowCount());
+                assertFalse(((BigIntVector) result.getVector("a.customer_id")).isNull(0));
+                assertTrue(((BigIntVector) result.getVector("b.id")).isNull(0), "residual failed -- treated as unmatched, right side null-padded");
+            }
+        }
+    }
+
+    @Test
+    void residualCondition_fullJoin_buildSideRowFailsResidualForEveryProbe_emittedInTheUnmatchedBuildPass() {
+        // The single customers row hash-matches the single orders row, but
+        // the residual fails -- FULL's second (unmatched-build) pass must
+        // still pick it up, exactly as if the hash probe itself had missed.
+        try (VectorSchemaRoot orders = ordersWithAmountBatch(new long[] {1}, new String[] {"small-svc"}, new Long[] {5L});
+             VectorSchemaRoot customers = customersWithThresholdBatch(new long[] {1}, new String[] {"us-east"}, new long[] {50})) {
+
+            List<ResidualCondition> residuals = List.of(new ResidualCondition("amount", ComparisonOp.GT, "threshold"));
+            try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.FULL,
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, residuals, allocator)) {
+                assertEquals(2, result.getRowCount(), "1 unmatched left (main pass) + 1 unmatched right (second pass)");
+
+                BigIntVector leftId = (BigIntVector) result.getVector("a.customer_id");
+                BigIntVector rightId = (BigIntVector) result.getVector("b.id");
+                assertFalse(leftId.isNull(0));
+                assertTrue(rightId.isNull(0), "row 0: unmatched left, from the main probe pass");
+                assertTrue(leftId.isNull(1));
+                assertFalse(rightId.isNull(1), "row 1: unmatched right, from FULL's second pass");
+            }
+        }
+    }
+
+    @Test
+    void residualCondition_rightJoinDelegation_swapsColumnsAndFlipsTheOperatorCorrectly() {
+        // Residuals are always expressed in the caller's own left-then-right
+        // order (same as every other QueryCommand call site, regardless of
+        // JoinType) -- RIGHT's internal LEFT-delegation swap must swap each
+        // residual's columns AND flip its operator to preserve meaning. If
+        // the flip were missing or wrong, id=1 would keep the WRONG order
+        // row (amount=5, not amount=100), since un-flipped "threshold(50) >
+        // amount(5)" is true while "threshold(50) > amount(100)" is false --
+        // the exact opposite of the correct amount > threshold outcome.
+        try (VectorSchemaRoot orders = ordersWithAmountBatch(
+                new long[] {1, 1}, new String[] {"big-svc", "small-svc"}, new Long[] {100L, 5L});
+             VectorSchemaRoot customers = customersWithThresholdBatch(
+                     new long[] {1, 2}, new String[] {"us-east", "eu-west"}, new long[] {50, 10})) {
+
+            List<ResidualCondition> residuals = List.of(new ResidualCondition("amount", ComparisonOp.GT, "threshold"));
+            try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.RIGHT,
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, residuals, allocator)) {
+                assertEquals(2, result.getRowCount(), "every customers row preserved: id=1 (matched) and id=2 (unmatched)");
+
+                VarCharVector region = (VarCharVector) result.getVector("b.region");
+                assertEquals("us-east", new String(region.get(0), StandardCharsets.UTF_8));
+                VarCharVector service = (VarCharVector) result.getVector("a.service");
+                assertEquals("big-svc", new String(service.get(0), StandardCharsets.UTF_8),
+                        "id=1 must match the amount=100 order row, not amount=5 -- proves the operator flip, not just the column swap");
+
+                assertEquals("eu-west", new String(region.get(1), StandardCharsets.UTF_8));
+                assertTrue(((BigIntVector) result.getVector("a.customer_id")).isNull(1), "id=2 has no customer_id=2 order at all");
+            }
+        }
+    }
+
+    @Test
+    void residualCondition_nullOnEitherSide_neverSatisfiesEvenNotEquals() {
+        // Standard SQL: any comparison (including !=) against a NULL is
+        // UNKNOWN, never true.
+        try (VectorSchemaRoot orders = ordersWithAmountBatch(new long[] {1}, new String[] {"svc"}, new Long[] {null});
+             VectorSchemaRoot customers = customersWithThresholdBatch(new long[] {1}, new String[] {"us-east"}, new long[] {50})) {
+
+            List<ResidualCondition> residuals = List.of(new ResidualCondition("amount", ComparisonOp.NEQ, "threshold"));
+            try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
+                    orders, List.of("customer_id"), "a", customers, List.of("id"), "b", false, residuals, allocator)) {
+                assertEquals(0, result.getRowCount(), "a NULL amount can never satisfy amount != threshold");
             }
         }
     }
