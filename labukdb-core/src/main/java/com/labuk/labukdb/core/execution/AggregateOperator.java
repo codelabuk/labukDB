@@ -1,5 +1,7 @@
 package com.labuk.labukdb.core.execution;
 
+import com.labuk.labukdb.core.execution.LongEncoding.CompositeLongKey;
+import com.labuk.labukdb.core.execution.VarCharEncoding.CompositeVarCharKey;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
@@ -52,16 +54,32 @@ public final class AggregateOperator {
             throw new IllegalArgumentException("At least one input batch is required");
         }
 
-        // Single primitive-typed group-by column -> hash as a raw long, no
-        // boxed List<Object> key at all (see LongKeyMultimap). Multi-column
-        // and VARCHAR group-by columns fall through to the boxed path below
-        // unchanged -- same cross-type matching behavior as before either
-        // way (see HashJoinOperator's identical fast-path guard for why).
-        boolean fastPath = groupByColumns.size() == 1
-                && isLongEncodable(inputBatches.get(0).getVector(groupByColumns.get(0)));
+        // One primitive-typed group-by column -> hash as a raw long, no
+        // boxed List<Object> key at all. One or more primitive-typed
+        // columns (any count) -> hash as a CompositeLongKey, same no-
+        // per-row-boxing idea generalized across columns (see
+        // aggregateMultiColumnFast's own javadoc for the null-handling
+        // nuance that generalization needs). One or more VARCHAR columns
+        // (and nothing else mixed in) -> hash/compare raw UTF-8 bytes
+        // directly against each vector's buffer via CompositeVarCharKey,
+        // avoiding getValue's new String(...) copy+decode entirely (see
+        // VarCharEncoding's own javadoc). A GROUP BY mixing long-encodable
+        // and VARCHAR columns still falls through to the boxed path below
+        // unchanged -- these two fast paths are parallel and separate, not
+        // a unified mixed-type composite key.
+        boolean allGroupColumnsLongEncodable = !groupByColumns.isEmpty() && groupByColumns.stream()
+                .allMatch(c -> LongEncoding.isLongEncodable(inputBatches.get(0).getVector(c)));
+        boolean allGroupColumnsVarChar = !groupByColumns.isEmpty() && groupByColumns.stream()
+                .allMatch(c -> VarCharEncoding.isVarChar(inputBatches.get(0).getVector(c)));
 
-        if (fastPath) {
+        if (allGroupColumnsLongEncodable && groupByColumns.size() == 1) {
             return aggregateSingleColumnFast(inputBatches, groupByColumns.get(0), aggregates, allocator);
+        }
+        if (allGroupColumnsLongEncodable) {
+            return aggregateMultiColumnFast(inputBatches, groupByColumns, aggregates, allocator);
+        }
+        if (allGroupColumnsVarChar) {
+            return aggregateVarCharFast(inputBatches, groupByColumns, aggregates, allocator);
         }
 
         Map<List<Object>, Map<AggregateSpec, Accumulator>> groups = new LinkedHashMap<>();
@@ -124,7 +142,7 @@ public final class AggregateOperator {
                     }
                     accumulators = nullGroup;
                 } else {
-                    long key = encodeLong(groupVector, row);
+                    long key = LongEncoding.encodeLong(groupVector, row);
                     Integer slot = keyToSlot.get(key);
                     if (slot == null) {
                         slot = accumulatorsBySlot.size();
@@ -153,7 +171,7 @@ public final class AggregateOperator {
 
         int row = 0;
         for (Map.Entry<Long, Integer> entry : keyToSlot.entrySet()) {
-            setLongKey(result.getVector(0), row, representativeGroupVector, entry.getKey());
+            LongEncoding.setLongKey(result.getVector(0), row, representativeGroupVector, entry.getKey());
             writeAccumulators(result, row, 1, accumulatorsBySlot.get(entry.getValue()), aggregates);
             row++;
         }
@@ -166,39 +184,182 @@ public final class AggregateOperator {
         return result;
     }
 
+    /**
+     * Same idea as {@link #aggregateSingleColumnFast}, generalized to more
+     * than one long-encodable group-by column via {@link CompositeLongKey}.
+     * Unlike the single-column case, there is no single shared "null
+     * group": {@code GROUP BY (a,b)} with {@code a=NULL,b=1} and {@code
+     * a=NULL,b=2} must stay separate groups, so null-ness is tracked per
+     * column in the key's {@code nullMask} instead of diverted to a
+     * separate accumulator -- every row still participates in exactly one
+     * composite-key bucket, matching {@code GROUP BY}'s standard
+     * "NULLs in the same combination of positions group together" rule.
+     */
+    private VectorSchemaRoot aggregateMultiColumnFast(
+            List<VectorSchemaRoot> inputBatches, List<String> groupByColumns,
+            List<AggregateSpec> aggregates, BufferAllocator allocator) {
+
+        Map<CompositeLongKey, Integer> keyToSlot = new LinkedHashMap<>();
+        List<long[]> representativeValuesBySlot = new ArrayList<>();
+        List<Map<AggregateSpec, Accumulator>> accumulatorsBySlot = new ArrayList<>();
+
+        for (VectorSchemaRoot batch : inputBatches) {
+            List<FieldVector> groupVectors = groupByColumns.stream().map(batch::getVector).toList();
+            List<FieldVector> aggVectors = aggregates.stream().map(spec -> batch.getVector(spec.column())).toList();
+
+            for (int row = 0; row < batch.getRowCount(); row++) {
+                long[] values = new long[groupVectors.size()];
+                long nullMask = 0L;
+                for (int c = 0; c < groupVectors.size(); c++) {
+                    FieldVector v = groupVectors.get(c);
+                    if (v.isNull(row)) {
+                        nullMask |= 1L << c;
+                    } else {
+                        values[c] = LongEncoding.encodeLong(v, row);
+                    }
+                }
+                CompositeLongKey key = new CompositeLongKey(values, nullMask);
+
+                Integer slot = keyToSlot.get(key);
+                if (slot == null) {
+                    slot = accumulatorsBySlot.size();
+                    keyToSlot.put(key, slot);
+                    representativeValuesBySlot.add(values);
+                    accumulatorsBySlot.add(newAccumulators(aggregates));
+                }
+                Map<AggregateSpec, Accumulator> accumulators = accumulatorsBySlot.get(slot);
+
+                for (int i = 0; i < aggregates.size(); i++) {
+                    AggregateSpec spec = aggregates.get(i);
+                    Object value = getValue(aggVectors.get(i), row);
+                    accumulators.get(spec).accept(value);
+                }
+            }
+        }
+
+        List<FieldVector> representativeGroupVectors =
+                groupByColumns.stream().map(inputBatches.get(0)::getVector).toList();
+        List<Field> outputFields = new ArrayList<>();
+        for (String column : groupByColumns) {
+            outputFields.add(inputBatches.get(0).getSchema().findField(column));
+        }
+        for (AggregateSpec spec : aggregates) {
+            outputFields.add(outputFieldFor(spec, inputBatches.get(0).getSchema()));
+        }
+        VectorSchemaRoot result = VectorSchemaRoot.create(new Schema(outputFields), allocator);
+        result.allocateNew();
+
+        int row = 0;
+        for (Map.Entry<CompositeLongKey, Integer> entry : keyToSlot.entrySet()) {
+            long[] values = representativeValuesBySlot.get(entry.getValue());
+            for (int c = 0; c < groupByColumns.size(); c++) {
+                FieldVector dest = result.getVector(c);
+                if (isNullColumn(entry.getKey(), c)) {
+                    dest.setNull(row);
+                } else {
+                    LongEncoding.setLongKey(dest, row, representativeGroupVectors.get(c), values[c]);
+                }
+            }
+            writeAccumulators(result, row, groupByColumns.size(), accumulatorsBySlot.get(entry.getValue()), aggregates);
+            row++;
+        }
+        result.setRowCount(row);
+        return result;
+    }
+
+    private static boolean isNullColumn(CompositeLongKey key, int column) {
+        return (key.nullMask() & (1L << column)) != 0;
+    }
+
+    /**
+     * Phase B of the boxed-path audit: same slot-bucketing idea as {@link
+     * #aggregateMultiColumnFast}, specialized for VARCHAR group-by columns
+     * via {@link CompositeVarCharKey} instead of {@link CompositeLongKey}
+     * -- no {@code new String(...)} allocation per row at all, since the
+     * key compares/hashes raw bytes directly against each vector's buffer.
+     * Representative output rows are copied out with {@code
+     * copyFromSafe}, the same primitive-to-primitive-style copy {@link
+     * HashJoinOperator#copyValue} already uses, rather than through any
+     * boxed value.
+     */
+    private VectorSchemaRoot aggregateVarCharFast(
+            List<VectorSchemaRoot> inputBatches, List<String> groupByColumns,
+            List<AggregateSpec> aggregates, BufferAllocator allocator) {
+
+        Map<CompositeVarCharKey, Integer> keyToSlot = new LinkedHashMap<>();
+        List<VarCharVector[]> representativeVectorsBySlot = new ArrayList<>();
+        List<int[]> representativeRowsBySlot = new ArrayList<>();
+        List<Map<AggregateSpec, Accumulator>> accumulatorsBySlot = new ArrayList<>();
+
+        for (VectorSchemaRoot batch : inputBatches) {
+            VarCharVector[] groupVectors = groupByColumns.stream()
+                    .map(c -> (VarCharVector) batch.getVector(c)).toArray(VarCharVector[]::new);
+            List<FieldVector> aggVectors = aggregates.stream().map(spec -> batch.getVector(spec.column())).toList();
+
+            for (int row = 0; row < batch.getRowCount(); row++) {
+                int[] rows = new int[groupVectors.length];
+                long nullMask = 0L;
+                for (int c = 0; c < groupVectors.length; c++) {
+                    rows[c] = row;
+                    if (groupVectors[c].isNull(row)) {
+                        nullMask |= 1L << c;
+                    }
+                }
+                CompositeVarCharKey key = new CompositeVarCharKey(groupVectors, rows, nullMask);
+
+                Integer slot = keyToSlot.get(key);
+                if (slot == null) {
+                    slot = accumulatorsBySlot.size();
+                    keyToSlot.put(key, slot);
+                    representativeVectorsBySlot.add(groupVectors);
+                    representativeRowsBySlot.add(rows);
+                    accumulatorsBySlot.add(newAccumulators(aggregates));
+                }
+                Map<AggregateSpec, Accumulator> accumulators = accumulatorsBySlot.get(slot);
+
+                for (int i = 0; i < aggregates.size(); i++) {
+                    AggregateSpec spec = aggregates.get(i);
+                    Object value = getValue(aggVectors.get(i), row);
+                    accumulators.get(spec).accept(value);
+                }
+            }
+        }
+
+        List<Field> outputFields = new ArrayList<>();
+        for (String column : groupByColumns) {
+            outputFields.add(inputBatches.get(0).getSchema().findField(column));
+        }
+        for (AggregateSpec spec : aggregates) {
+            outputFields.add(outputFieldFor(spec, inputBatches.get(0).getSchema()));
+        }
+        VectorSchemaRoot result = VectorSchemaRoot.create(new Schema(outputFields), allocator);
+        result.allocateNew();
+
+        int row = 0;
+        for (Map.Entry<CompositeVarCharKey, Integer> entry : keyToSlot.entrySet()) {
+            VarCharVector[] vectors = representativeVectorsBySlot.get(entry.getValue());
+            int[] rows = representativeRowsBySlot.get(entry.getValue());
+            for (int c = 0; c < groupByColumns.size(); c++) {
+                FieldVector dest = result.getVector(c);
+                if (vectors[c].isNull(rows[c])) {
+                    dest.setNull(row);
+                } else {
+                    dest.copyFromSafe(rows[c], row, vectors[c]);
+                }
+            }
+            writeAccumulators(result, row, groupByColumns.size(), accumulatorsBySlot.get(entry.getValue()), aggregates);
+            row++;
+        }
+        result.setRowCount(row);
+        return result;
+    }
+
     private void writeAccumulators(VectorSchemaRoot result, int row, int startCol,
                                     Map<AggregateSpec, Accumulator> accumulators, List<AggregateSpec> aggregates) {
         int col = startCol;
         for (AggregateSpec spec : aggregates) {
             setValue(result.getVector(col++), row, accumulators.get(spec).result(spec.function()));
         }
-    }
-
-    /** Writes a raw long key (from {@link #encodeLong}) back out as its original Arrow type. */
-    private void setLongKey(FieldVector dest, int row, FieldVector sourceType, long key) {
-        if (sourceType instanceof IntVector) ((IntVector) dest).setSafe(row, (int) key);
-        else if (sourceType instanceof BigIntVector) ((BigIntVector) dest).setSafe(row, key);
-        else if (sourceType instanceof BitVector) ((BitVector) dest).setSafe(row, (int) key);
-        else if (sourceType instanceof Float4Vector) ((Float4Vector) dest).setSafe(row, (float) Double.longBitsToDouble(key));
-        else if (sourceType instanceof Float8Vector) ((Float8Vector) dest).setSafe(row, Double.longBitsToDouble(key));
-        else if (sourceType instanceof TimeStampMicroVector) ((TimeStampMicroVector) dest).setSafe(row, key);
-        else throw new UnsupportedOperationException("Not long-encodable: " + sourceType.getClass());
-    }
-
-    private static boolean isLongEncodable(FieldVector v) {
-        return v instanceof IntVector || v instanceof BigIntVector || v instanceof BitVector
-                || v instanceof Float4Vector || v instanceof Float8Vector || v instanceof TimeStampMicroVector;
-    }
-
-    /** Must only be called on a vector {@link #isLongEncodable}; widens/bit-casts so equal values hash/compare equal. */
-    private static long encodeLong(FieldVector v, int row) {
-        if (v instanceof IntVector iv) return iv.get(row);
-        if (v instanceof BigIntVector bv) return bv.get(row);
-        if (v instanceof BitVector bv) return bv.get(row) != 0 ? 1L : 0L;
-        if (v instanceof Float4Vector fv) return Double.doubleToLongBits((double) fv.get(row));
-        if (v instanceof Float8Vector fv) return Double.doubleToLongBits(fv.get(row));
-        if (v instanceof TimeStampMicroVector tv) return tv.get(row);
-        throw new IllegalStateException("Not long-encodable: " + v.getClass());
     }
 
     private Map<AggregateSpec, Accumulator> newAccumulators(List<AggregateSpec> aggregates) {

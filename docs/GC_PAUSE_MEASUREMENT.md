@@ -163,3 +163,73 @@ No change to the project's default GC, `pom.xml`, or `maven.compiler.release`.
 No fix to any boxed code path. No vectorized Parquet decode implementation.
 No new dependency (JMH or otherwise) — pause data was captured via the
 JDK's own built-in unified logging (`-Xlog:gc*`).
+
+## Follow-up: boxed-path audit (status-table #40), re-measured
+
+Status-table #40 ("Boxed-path audit") was pursued despite this doc's own
+"not strongly justified by pause-time alone" recommendation above — the
+decision was to reduce allocation volume regardless of pause time, since
+it genuinely helps CPU/throughput and allocation-stall risk under real
+data volumes this harness's modest scale doesn't capture. Two changes:
+
+- **Phase A** — generalized `AggregateOperator`'s/`HashJoinOperator`'s
+  existing single-long-encodable-column fast path to *any number* of
+  long-encodable columns via a new `CompositeLongKey`; added the same
+  idea to `WindowFunctionOperator` (single partition/order column) and
+  `RowDeduplicator` (every column in the row). None of this touches
+  VARCHAR keys.
+- **Phase B** — a new, separate VARCHAR fast path (`VarCharEncoding`):
+  compares/hashes raw UTF-8 bytes directly against each `VarCharVector`'s
+  underlying buffer (via `org.apache.arrow.memory.util.ByteFunctionHelpers`,
+  confirmed present via `javap` before writing any code against it, not
+  assumed from memory), avoiding `getValue`'s `new String(v.get(index),
+  UTF_8)` — which itself pays for two copies (the `byte[]` from `get()`,
+  then the UTF-8-decoded `String`).
+
+**This harness's four original methods were left unchanged on purpose.**
+All four group/join/partition/dedupe on VARCHAR columns (`service`/
+`region`) — before #40 this exercised the boxed path; after #40, Phase B
+means all four now exercise the *new VARCHAR fast path* instead, with no
+harness edit needed to prove it. A fifth method,
+`runAggregateCompositeLongFastPathIteration` (2-column, all-`BigIntVector`
+`GROUP BY`), was added to isolate Phase A's composite-long-key path
+specifically, since none of the original four could reach it (previously
+impossible: Phase A requires every key column long-encodable, and the
+original four are VARCHAR-keyed by design).
+
+**Re-measured under G1 only** (ZGC's sub-millisecond pause promise was
+already established above and doesn't change with less garbage per
+pause; same JVM flags as before: `-Xms1g -Xmx1g
+-XX:MaxDirectMemorySize=4g -XX:+UseG1GC`), three 60-second runs:
+
+| Run | Iterations/60s | Pause count | Max pause (ms) | Total pause (ms) | % of wall-clock |
+|---|---|---|---|---|---|
+| 1 | 11 | 20 | 8.625 | 76.357 | 0.1273% |
+| 2 | 11 | 20 | 13.099 | 95.557 | 0.1593% |
+| 3 | 13 | 23 | 19.263 | 97.630 | 0.1627% |
+
+(Baseline, before #40, for comparison: 14/14/10 iterations, 25/25/19
+pauses, max 11.834/12.463/12.580ms, total 92.223/89.007/80.450ms,
+0.1537%/0.1484%/0.1341% of wall-clock — see the Results table above.)
+
+**Interpretation — no material pause-time change, as expected.** Total
+pause time as a fraction of wall-clock is statistically indistinguishable
+before and after (~0.13-0.16% either way; the after-numbers are noisy
+enough to land on both sides of the before-numbers). This is consistent
+with G1's pause duration being governed mainly by live-set/region-scan
+cost, not raw garbage volume — reducing *how much* short-lived garbage
+gets created doesn't shrink an individual G1 pause by much at this scale.
+Iteration counts dropped slightly (11/11/13 vs. 14/14/10) because this
+harness now does five operator calls per iteration instead of four, not
+because anything got slower — a fair throughput comparison would need a
+dedicated before/after benchmark isolating one method's row-processing
+rate, which this pause-focused harness was never built to do.
+
+**Bottom line:** #40 delivers what it always could honestly promise —
+less garbage created per row on composite/VARCHAR-keyed paths, which is
+a genuine CPU/allocation-pressure win independent of this measurement —
+but, consistent with this doc's original recommendation, it does not
+meaningfully change G1 pause *duration* at the scale this harness
+exercises. The ZGC-deployment change (`docs/USAGE.md`) remains the
+actually-effective lever for pause time specifically; #40 was pursued for
+its own, different, legitimate reason.

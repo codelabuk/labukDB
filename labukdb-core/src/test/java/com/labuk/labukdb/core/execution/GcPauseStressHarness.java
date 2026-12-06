@@ -30,6 +30,17 @@ import java.util.List;
  * with {@code -Xlog:gc*} and the desired {@code -XX:+Use...GC} flag set on
  * the command line -- see {@code docs/GC_PAUSE_MEASUREMENT.md} for the
  * exact invocations used and the resulting numbers.
+ *
+ * <b>Status-table item #40 (boxed-path audit) follow-up:</b> the four
+ * VARCHAR-keyed methods below are left exactly as they were for #38's
+ * baseline -- they now exercise the new Phase B VARCHAR fast paths
+ * instead of the old boxed path (every one of them uses only VARCHAR
+ * group/join/partition columns), so re-running this same harness
+ * unchanged already measures Phase B's effect. {@link
+ * #runAggregateCompositeLongFastPathIteration} is new: a 2-column
+ * all-{@code BigIntVector} {@code GROUP BY} that was impossible to
+ * fast-path before #40 and uses the new Phase A composite-long-key path
+ * now, isolating that specific improvement.
  */
 public final class GcPauseStressHarness {
 
@@ -47,6 +58,7 @@ public final class GcPauseStressHarness {
                 runAggregateBoxedIteration(allocator);
                 runHashJoinBoxedIteration(allocator);
                 runWindowFunctionIteration(allocator);
+                runAggregateCompositeLongFastPathIteration(allocator);
                 iterations++;
             }
         }
@@ -110,6 +122,38 @@ public final class GcPauseStressHarness {
         try (VectorSchemaRoot batch = buildBatch(allocator);
              VectorSchemaRoot result = new WindowFunctionOperator().apply(
                      batch, List.of("service", "region", "amount"), List.of(spec), allocator)) {
+        }
+    }
+
+    /** region_id(long), tier_id(long), amount(long) -- a composite GROUP BY key that only #40's new Phase A fast path can take without boxing. */
+    private static VectorSchemaRoot buildLongKeyBatch(BufferAllocator allocator) {
+        Field region = new Field("region_id", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        Field tier = new Field("tier_id", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        Field amount = new Field("amount", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        Schema schema = new Schema(List.of(region, tier, amount));
+
+        VectorSchemaRoot batch = VectorSchemaRoot.create(schema, allocator);
+        batch.allocateNew();
+        BigIntVector regionVector = (BigIntVector) batch.getVector("region_id");
+        BigIntVector tierVector = (BigIntVector) batch.getVector("tier_id");
+        BigIntVector amountVector = (BigIntVector) batch.getVector("amount");
+        for (int i = 0; i < ROWS_PER_ITERATION; i++) {
+            int group = i % DISTINCT_GROUPS;
+            regionVector.setSafe(i, group);
+            tierVector.setSafe(i, group % 7);
+            amountVector.setSafe(i, i);
+        }
+        batch.setRowCount(ROWS_PER_ITERATION);
+        return batch;
+    }
+
+    /** Two-column all-long-encodable GROUP BY (region_id, tier_id) -- status-table item #40's new composite-long-key fast path, previously impossible to reach without this change. */
+    private static void runAggregateCompositeLongFastPathIteration(BufferAllocator allocator) {
+        try (VectorSchemaRoot batch = buildLongKeyBatch(allocator);
+             VectorSchemaRoot result = new AggregateOperator().aggregate(
+                     List.of(batch), List.of("region_id", "tier_id"),
+                     List.of(new AggregateSpec("amount", AggregateFunction.SUM, "total")),
+                     allocator)) {
         }
     }
 

@@ -192,6 +192,122 @@ class HashJoinOperatorTest {
         }
     }
 
+    /** Two BigIntVector key columns on both sides -- exercises the composite long-key fast path, not the boxed List&lt;Object&gt; path. */
+    @Test
+    void multiKeyJoin_bothPrimitiveColumns_usesCompositeFastPathAndMatchesCorrectly() {
+        Field customerId = new Field("customer_id", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        Field accountId = new Field("account_id", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        try (BufferAllocator a = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot left = VectorSchemaRoot.create(new Schema(List.of(customerId, accountId)), a);
+             VectorSchemaRoot right = VectorSchemaRoot.create(new Schema(List.of(customerId, accountId)), a)) {
+            left.allocateNew();
+            BigIntVector leftCustomer = (BigIntVector) left.getVector("customer_id");
+            BigIntVector leftAccount = (BigIntVector) left.getVector("account_id");
+            leftCustomer.setSafe(0, 1L);
+            leftAccount.setSafe(0, 10L);
+            leftCustomer.setSafe(1, 1L);
+            leftAccount.setSafe(1, 20L); // same customer, different account -- must not match right's (1,10)
+            left.setRowCount(2);
+
+            right.allocateNew();
+            BigIntVector rightCustomer = (BigIntVector) right.getVector("customer_id");
+            BigIntVector rightAccount = (BigIntVector) right.getVector("account_id");
+            rightCustomer.setSafe(0, 1L);
+            rightAccount.setSafe(0, 10L);
+            right.setRowCount(1);
+
+            try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
+                    left, List.of("customer_id", "account_id"), "a", right, List.of("customer_id", "account_id"), "b",
+                    false, List.of(), a)) {
+                assertEquals(1, result.getRowCount(), "only (customer_id=1, account_id=10) matches on both key columns");
+            }
+        }
+    }
+
+    /** A null in any composite-key column must never match, same rule as the single-column fast path and the boxed path. */
+    @Test
+    void multiKeyJoin_bothPrimitiveColumns_nullInEitherKeyColumn_neverMatches() {
+        Field customerId = new Field("customer_id", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        Field accountId = new Field("account_id", FieldType.nullable(new ArrowType.Int(64, true)), null);
+        try (BufferAllocator a = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot left = VectorSchemaRoot.create(new Schema(List.of(customerId, accountId)), a);
+             VectorSchemaRoot right = VectorSchemaRoot.create(new Schema(List.of(customerId, accountId)), a)) {
+            left.allocateNew();
+            ((BigIntVector) left.getVector("customer_id")).setNull(0);
+            ((BigIntVector) left.getVector("account_id")).setSafe(0, 10L);
+            left.setRowCount(1);
+
+            right.allocateNew();
+            ((BigIntVector) right.getVector("customer_id")).setNull(0); // null on both sides, same column
+            ((BigIntVector) right.getVector("account_id")).setSafe(0, 10L);
+            right.setRowCount(1);
+
+            try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
+                    left, List.of("customer_id", "account_id"), "a", right, List.of("customer_id", "account_id"), "b",
+                    false, List.of(), a)) {
+                assertEquals(0, result.getRowCount(), "a null key component must never match, even a mutually-null one");
+            }
+        }
+    }
+
+    /** Two VarCharVector key columns on both sides -- exercises Phase B's composite VARCHAR fast path, not the boxed List&lt;Object&gt; path. */
+    @Test
+    void multiKeyJoin_bothVarCharColumns_usesVarCharFastPathAndMatchesCorrectly() {
+        Field service = new Field("service", FieldType.nullable(ArrowType.Utf8.INSTANCE), null);
+        Field region = new Field("region", FieldType.nullable(ArrowType.Utf8.INSTANCE), null);
+        try (BufferAllocator a = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot left = VectorSchemaRoot.create(new Schema(List.of(service, region)), a);
+             VectorSchemaRoot right = VectorSchemaRoot.create(new Schema(List.of(service, region)), a)) {
+            left.allocateNew();
+            VarCharVector leftService = (VarCharVector) left.getVector("service");
+            VarCharVector leftRegion = (VarCharVector) left.getVector("region");
+            leftService.setSafe(0, "auth".getBytes(StandardCharsets.UTF_8));
+            leftRegion.setSafe(0, "us".getBytes(StandardCharsets.UTF_8));
+            leftService.setSafe(1, "auth".getBytes(StandardCharsets.UTF_8));
+            leftRegion.setSafe(1, "eu".getBytes(StandardCharsets.UTF_8)); // same service, different region -- must not match right's (auth,us)
+            left.setRowCount(2);
+
+            right.allocateNew();
+            VarCharVector rightService = (VarCharVector) right.getVector("service");
+            VarCharVector rightRegion = (VarCharVector) right.getVector("region");
+            rightService.setSafe(0, "auth".getBytes(StandardCharsets.UTF_8));
+            rightRegion.setSafe(0, "us".getBytes(StandardCharsets.UTF_8));
+            right.setRowCount(1);
+
+            try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
+                    left, List.of("service", "region"), "a", right, List.of("service", "region"), "b",
+                    false, List.of(), a)) {
+                assertEquals(1, result.getRowCount(), "only (service=auth, region=us) matches on both key columns");
+            }
+        }
+    }
+
+    /** A null in any VARCHAR composite-key column must never match, same rule as the long-encodable composite and boxed paths. */
+    @Test
+    void multiKeyJoin_bothVarCharColumns_nullInEitherKeyColumn_neverMatches() {
+        Field service = new Field("service", FieldType.nullable(ArrowType.Utf8.INSTANCE), null);
+        Field region = new Field("region", FieldType.nullable(ArrowType.Utf8.INSTANCE), null);
+        try (BufferAllocator a = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot left = VectorSchemaRoot.create(new Schema(List.of(service, region)), a);
+             VectorSchemaRoot right = VectorSchemaRoot.create(new Schema(List.of(service, region)), a)) {
+            left.allocateNew();
+            ((VarCharVector) left.getVector("service")).setNull(0);
+            ((VarCharVector) left.getVector("region")).setSafe(0, "us".getBytes(StandardCharsets.UTF_8));
+            left.setRowCount(1);
+
+            right.allocateNew();
+            ((VarCharVector) right.getVector("service")).setNull(0); // null on both sides, same column
+            ((VarCharVector) right.getVector("region")).setSafe(0, "us".getBytes(StandardCharsets.UTF_8));
+            right.setRowCount(1);
+
+            try (VectorSchemaRoot result = new HashJoinOperator().join(JoinType.INNER,
+                    left, List.of("service", "region"), "a", right, List.of("service", "region"), "b",
+                    false, List.of(), a)) {
+                assertEquals(0, result.getRowCount(), "a null key component must never match, even a mutually-null one");
+            }
+        }
+    }
+
     @Test
     void leftJoin_unmatchedLeftRow_isPreservedWithRightColumnsNull() {
         try (VectorSchemaRoot orders = ordersBatch(new long[] {1, 999}, new String[] {"auth-svc", "orphan-svc"});

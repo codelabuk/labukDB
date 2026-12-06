@@ -1,7 +1,10 @@
 package com.labuk.labukdb.core.execution;
 
+import com.labuk.labukdb.core.execution.LongEncoding.CompositeLongKey;
+import com.labuk.labukdb.core.execution.VarCharEncoding.CompositeVarCharKey;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 
 import java.util.ArrayList;
@@ -35,16 +38,34 @@ public final class RowDeduplicator {
         List<FieldVector> sourceVectors = source.getFieldVectors();
         int rowCount = source.getRowCount();
 
-        Set<List<Object>> seen = new LinkedHashSet<>();
-        List<Integer> keptRows = new ArrayList<>();
-        for (int r = 0; r < rowCount; r++) {
-            Object[] values = new Object[sourceVectors.size()];
-            for (int c = 0; c < sourceVectors.size(); c++) {
-                values[c] = sourceVectors.get(c).getObject(r);
-            }
-            if (seen.add(Arrays.asList(values))) {
-                keptRows.add(r);
-            }
+        // Every column long-encodable (plausible for a UNION of purely
+        // numeric/boolean/timestamp tables) -> dedupe on a CompositeLongKey,
+        // no per-row boxing at all. Any VARCHAR/BigDecimal/LocalDateTime
+        // column anywhere in the row falls back to the fully general
+        // getObject()-based path below unchanged -- all-or-nothing per
+        // call, not per-column (same discipline as AggregateOperator's/
+        // HashJoinOperator's fast paths). Null handling matches this
+        // class's existing semantics: null equals null for dedup purposes
+        // (see nullMask -- unlike a join key, there's no "never matches"
+        // rule here).
+        boolean allColumnsLongEncodable = !sourceVectors.isEmpty()
+                && sourceVectors.stream().allMatch(LongEncoding::isLongEncodable);
+        // Phase B of the boxed-path audit: every column VARCHAR (also
+        // plausible for a UNION of purely textual tables) -> dedupe via
+        // CompositeVarCharKey, hashing/comparing raw bytes directly
+        // against each vector's buffer instead of getObject()'s Text/
+        // String materialization. Parallel to the long-encodable fast
+        // path above, not unified with it.
+        boolean allColumnsVarChar = !sourceVectors.isEmpty()
+                && sourceVectors.stream().allMatch(VarCharEncoding::isVarChar);
+
+        List<Integer> keptRows;
+        if (allColumnsLongEncodable) {
+            keptRows = deduplicateLongEncodableFast(sourceVectors, rowCount);
+        } else if (allColumnsVarChar) {
+            keptRows = deduplicateVarCharFast(sourceVectors, rowCount);
+        } else {
+            keptRows = deduplicateBoxed(sourceVectors, rowCount);
         }
 
         VectorSchemaRoot result = VectorSchemaRoot.create(source.getSchema(), allocator);
@@ -59,5 +80,61 @@ public final class RowDeduplicator {
         }
         result.setRowCount(outRow);
         return result;
+    }
+
+    private List<Integer> deduplicateLongEncodableFast(List<FieldVector> sourceVectors, int rowCount) {
+        Set<CompositeLongKey> seen = new LinkedHashSet<>();
+        List<Integer> keptRows = new ArrayList<>();
+        for (int r = 0; r < rowCount; r++) {
+            long[] values = new long[sourceVectors.size()];
+            long nullMask = 0L;
+            for (int c = 0; c < sourceVectors.size(); c++) {
+                FieldVector v = sourceVectors.get(c);
+                if (v.isNull(r)) {
+                    nullMask |= 1L << c;
+                } else {
+                    values[c] = LongEncoding.encodeLong(v, r);
+                }
+            }
+            if (seen.add(new CompositeLongKey(values, nullMask))) {
+                keptRows.add(r);
+            }
+        }
+        return keptRows;
+    }
+
+    private List<Integer> deduplicateVarCharFast(List<FieldVector> sourceVectors, int rowCount) {
+        VarCharVector[] vectors = sourceVectors.toArray(new VarCharVector[0]);
+        Set<CompositeVarCharKey> seen = new LinkedHashSet<>();
+        List<Integer> keptRows = new ArrayList<>();
+        for (int r = 0; r < rowCount; r++) {
+            int[] rows = new int[vectors.length];
+            long nullMask = 0L;
+            for (int c = 0; c < vectors.length; c++) {
+                rows[c] = r;
+                if (vectors[c].isNull(r)) {
+                    nullMask |= 1L << c;
+                }
+            }
+            if (seen.add(new CompositeVarCharKey(vectors, rows, nullMask))) {
+                keptRows.add(r);
+            }
+        }
+        return keptRows;
+    }
+
+    private List<Integer> deduplicateBoxed(List<FieldVector> sourceVectors, int rowCount) {
+        Set<List<Object>> seen = new LinkedHashSet<>();
+        List<Integer> keptRows = new ArrayList<>();
+        for (int r = 0; r < rowCount; r++) {
+            Object[] values = new Object[sourceVectors.size()];
+            for (int c = 0; c < sourceVectors.size(); c++) {
+                values[c] = sourceVectors.get(c).getObject(r);
+            }
+            if (seen.add(Arrays.asList(values))) {
+                keptRows.add(r);
+            }
+        }
+        return keptRows;
     }
 }

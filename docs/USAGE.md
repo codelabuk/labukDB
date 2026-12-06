@@ -327,12 +327,23 @@ diagnosis behind this.
 
 ```
 java --add-opens=java.base/java.nio=org.apache.arrow.memory.core,ALL-UNNAMED \
+     -XX:+UseZGC \
      -jar labukdb-server-app/target/labukdb-server-app.jar
 ```
 
 The `--add-opens` flag is required because Arrow's off-heap memory
 library needs it on Java 9+ (`mvn test` sets it automatically via
 Surefire's `argLine`; running the built jar directly needs it explicit).
+
+**`-XX:+UseZGC`** is recommended for this process specifically: unlike the
+CLI (which runs one query and exits), the Flight server is long-lived, so
+GC pause behavior actually affects query-serving latency. Measured on
+this engine's own boxing-heavy query paths (`docs/GC_PAUSE_MEASUREMENT.md`,
+status-table item #38), ZGC's worst observed pause was ~1ms vs. the
+default G1 collector's ~12ms on the same workload — a deployment-only
+change, no code or build-config change needed. Requires no JDK upgrade:
+non-generational ZGC has been available since JDK 11, well below this
+project's own `maven.compiler.release=17` baseline.
 
 A client sends a JSON-encoded request as a `FlightDescriptor`'s command
 bytes. **Reads** go through `GetFlightInfo`/`DoGet`; **writes** through

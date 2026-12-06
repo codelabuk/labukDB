@@ -1,5 +1,7 @@
 package com.labuk.labukdb.core.execution;
 
+import com.labuk.labukdb.core.execution.LongEncoding.CompositeLongKey;
+import com.labuk.labukdb.core.execution.VarCharEncoding.CompositeVarCharKey;
 import com.labuk.labukdb.core.planner.ComparisonOp;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BigIntVector;
@@ -150,17 +152,37 @@ public final class HashJoinOperator {
         // fast path already makes -- java.util.HashMap's own internals beat
         // a hand-rolled open-addressing table at the row counts measured
         // here, so this reuses a standard Map rather than a bespoke one;
-        // see docs/ARCHITECTURE.md for the benchmark that showed
-        // this). Composite keys and VARCHAR keys fall through to the boxed
-        // List<Object> path below unchanged. Requiring the *same* vector
-        // class on both sides mirrors the boxed path's own existing
-        // behavior: getValue() boxes IntVector to Integer and BigIntVector
-        // to Long, which never .equals() each other either -- so this fast
-        // path introduces no new cross-type matching behavior, just a
-        // faster version of what already matches.
-        boolean fastPath = buildKeyVectors.size() == 1
-                && isLongEncodable(buildKeyVectors.get(0))
-                && buildKeyVectors.get(0).getClass() == probeKeyVectors.get(0).getClass();
+        // see docs/ARCHITECTURE.md for the benchmark that showed this).
+        // More than one key column, every one primitive-typed on both sides
+        // -> same idea generalized via CompositeLongKey (see
+        // AggregateOperator.aggregateMultiColumnFast). VARCHAR keys still
+        // fall through to the boxed List<Object> path below unchanged.
+        // Requiring the *same* vector class on both sides, per column,
+        // mirrors the boxed path's own existing behavior: getValue() boxes
+        // IntVector to Integer and BigIntVector to Long, which never
+        // .equals() each other either -- so this fast path introduces no
+        // new cross-type matching behavior, just a faster version of what
+        // already matches.
+        boolean allKeysLongEncodable = true;
+        boolean allKeysVarChar = true;
+        for (int i = 0; i < buildKeyVectors.size(); i++) {
+            if (!LongEncoding.isLongEncodable(buildKeyVectors.get(i))
+                    || buildKeyVectors.get(i).getClass() != probeKeyVectors.get(i).getClass()) {
+                allKeysLongEncodable = false;
+            }
+            if (!VarCharEncoding.isVarChar(buildKeyVectors.get(i)) || !VarCharEncoding.isVarChar(probeKeyVectors.get(i))) {
+                allKeysVarChar = false;
+            }
+        }
+        boolean singleColumnFastPath = allKeysLongEncodable && buildKeyVectors.size() == 1;
+        boolean compositeFastPath = allKeysLongEncodable && buildKeyVectors.size() > 1;
+        // Phase B of the boxed-path audit: every key column VARCHAR on
+        // both sides -> hash/compare raw bytes directly, no boxed
+        // List<Object> key (see VarCharEncoding's own javadoc). Parallel
+        // to the long-encodable fast paths above, not unified with them --
+        // a join mixing a VARCHAR key column with a long-encodable one
+        // still falls through to the boxed path below.
+        boolean varCharFastPath = allKeysVarChar;
 
         // NOT_IN only: whether any build-side row was skipped below for
         // having a NULL key -- see this class's own javadoc for why that
@@ -169,8 +191,10 @@ public final class HashJoinOperator {
         boolean buildHasNullKey = false;
 
         Map<Long, List<Integer>> longIndex = null;
+        Map<CompositeLongKey, List<Integer>> compositeIndex = null;
+        Map<CompositeVarCharKey, List<Integer>> varCharIndex = null;
         Map<List<Object>, List<Integer>> boxedIndex = null;
-        if (fastPath) {
+        if (singleColumnFastPath) {
             FieldVector buildKey = buildKeyVectors.get(0);
             longIndex = new LinkedHashMap<>();
             for (int row = 0; row < buildRoot.getRowCount(); row++) {
@@ -178,7 +202,27 @@ public final class HashJoinOperator {
                     buildHasNullKey = true; // a null key component never matches -- standard SQL join semantics
                     continue;
                 }
-                longIndex.computeIfAbsent(encodeLong(buildKey, row), k -> new ArrayList<>()).add(row);
+                longIndex.computeIfAbsent(LongEncoding.encodeLong(buildKey, row), k -> new ArrayList<>()).add(row);
+            }
+        } else if (compositeFastPath) {
+            compositeIndex = new LinkedHashMap<>();
+            for (int row = 0; row < buildRoot.getRowCount(); row++) {
+                CompositeLongKey key = compositeKeyTuple(buildKeyVectors, row);
+                if (key == null) {
+                    buildHasNullKey = true; // any null key component never matches -- same rule as the boxed path
+                    continue;
+                }
+                compositeIndex.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
+            }
+        } else if (varCharFastPath) {
+            varCharIndex = new LinkedHashMap<>();
+            for (int row = 0; row < buildRoot.getRowCount(); row++) {
+                CompositeVarCharKey key = compositeVarCharKeyTuple(buildKeyVectors, row);
+                if (key == null) {
+                    buildHasNullKey = true; // any null key component never matches -- same rule as the boxed path
+                    continue;
+                }
+                varCharIndex.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
             }
         } else {
             boxedIndex = new LinkedHashMap<>();
@@ -221,9 +265,15 @@ public final class HashJoinOperator {
         int outRow = 0;
         for (int p = 0; p < probeRoot.getRowCount(); p++) {
             List<Integer> matches;
-            if (fastPath) {
+            if (singleColumnFastPath) {
                 FieldVector probeKey = probeKeyVectors.get(0);
-                matches = probeKey.isNull(p) ? null : longIndex.get(encodeLong(probeKey, p));
+                matches = probeKey.isNull(p) ? null : longIndex.get(LongEncoding.encodeLong(probeKey, p));
+            } else if (compositeFastPath) {
+                CompositeLongKey key = compositeKeyTuple(probeKeyVectors, p);
+                matches = key == null ? null : compositeIndex.get(key);
+            } else if (varCharFastPath) {
+                CompositeVarCharKey key = compositeVarCharKeyTuple(probeKeyVectors, p);
+                matches = key == null ? null : varCharIndex.get(key);
             } else {
                 List<Object> key = keyTuple(probeKeyVectors, p);
                 matches = key == null ? null : boxedIndex.get(key);
@@ -409,22 +459,6 @@ public final class HashJoinOperator {
         };
     }
 
-    private static boolean isLongEncodable(FieldVector v) {
-        return v instanceof IntVector || v instanceof BigIntVector || v instanceof BitVector
-                || v instanceof Float4Vector || v instanceof Float8Vector || v instanceof TimeStampMicroVector;
-    }
-
-    /** Must only be called on a vector {@link #isLongEncodable}; widens/bit-casts so equal values hash/compare equal. */
-    private static long encodeLong(FieldVector v, int row) {
-        if (v instanceof IntVector iv) return iv.get(row);
-        if (v instanceof BigIntVector bv) return bv.get(row);
-        if (v instanceof BitVector bv) return bv.get(row) != 0 ? 1L : 0L;
-        if (v instanceof Float4Vector fv) return Double.doubleToLongBits((double) fv.get(row));
-        if (v instanceof Float8Vector fv) return Double.doubleToLongBits(fv.get(row));
-        if (v instanceof TimeStampMicroVector tv) return tv.get(row);
-        throw new IllegalStateException("Not long-encodable: " + v.getClass());
-    }
-
     private List<Object> keyTuple(List<FieldVector> keyVectors, int row) {
         List<Object> key = new ArrayList<>(keyVectors.size());
         for (FieldVector v : keyVectors) {
@@ -434,6 +468,41 @@ public final class HashJoinOperator {
             key.add(getValue(v, row));
         }
         return key;
+    }
+
+    /**
+     * Join-key analog of {@link #keyTuple}, for the composite long-
+     * encodable fast path: returns {@code null} (never matches, same as
+     * {@code keyTuple}) the moment any key column is null -- unlike
+     * {@link AggregateOperator}'s grouping case, a join key has no "all
+     * NULLs form one group" rule, so there's no need for a null bitmask
+     * here at all; a row either fully qualifies or is skipped entirely.
+     */
+    private static CompositeLongKey compositeKeyTuple(List<FieldVector> keyVectors, int row) {
+        long[] values = new long[keyVectors.size()];
+        for (int i = 0; i < keyVectors.size(); i++) {
+            FieldVector v = keyVectors.get(i);
+            if (v.isNull(row)) {
+                return null;
+            }
+            values[i] = LongEncoding.encodeLong(v, row);
+        }
+        return new CompositeLongKey(values, 0L);
+    }
+
+    /** VARCHAR analog of {@link #compositeKeyTuple} -- returns {@code null} the moment any key column is null, same join-key semantics, no null bitmask needed. */
+    private static CompositeVarCharKey compositeVarCharKeyTuple(List<FieldVector> keyVectors, int row) {
+        VarCharVector[] vectors = new VarCharVector[keyVectors.size()];
+        int[] rows = new int[keyVectors.size()];
+        for (int i = 0; i < keyVectors.size(); i++) {
+            VarCharVector v = (VarCharVector) keyVectors.get(i);
+            if (v.isNull(row)) {
+                return null;
+            }
+            vectors[i] = v;
+            rows[i] = row;
+        }
+        return new CompositeVarCharKey(vectors, rows, 0L);
     }
 
     private Field renamed(Field field, String alias) {
@@ -446,9 +515,9 @@ public final class HashJoinOperator {
      * the whole operator (a duplicate build-side key multiplies it by the
      * fan-out), so boxing here is the first thing worth removing. {@code
      * getValue} below still exists for the key-extraction path, which only
-     * avoids per-row composite-key boxing for a single primitive-typed key
-     * column (see the {@code fastPath} branch in {@link #join}) --
-     * composite and VARCHAR keys still need it.
+     * avoids per-row boxing for primitive-typed key columns (see {@code
+     * singleColumnFastPath}/{@code compositeFastPath} in {@link #join}) --
+     * VARCHAR keys still need it.
      */
     private static void copyValue(FieldVector src, int srcIdx, FieldVector dest, int destIdx) {
         if (src.isNull(srcIdx)) {

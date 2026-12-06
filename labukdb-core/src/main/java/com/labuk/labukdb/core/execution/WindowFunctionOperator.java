@@ -131,14 +131,50 @@ public final class WindowFunctionOperator {
         List<FieldVector> orderVectors = spec.orderBy().stream().map(k -> input.getVector(k.column())).toList();
         FieldVector valueVector = spec.column() != null ? input.getVector(spec.column()) : null;
 
+        // Exactly one long-encodable PARTITION BY column -> compare two
+        // sorted rows' raw encoded values directly, no List<Object>
+        // allocation at all (there's nothing to combine; it's always one
+        // value). Exactly one VARCHAR PARTITION BY column (Phase B of the
+        // boxed-path audit) -> same idea, comparing raw bytes directly
+        // against the vector's buffer instead (see VarCharEncoding).
+        // More than one partition column, or a column that's neither,
+        // falls back to extractKey's boxed comparison unchanged -- same
+        // all-or-nothing discipline as AggregateOperator's/
+        // HashJoinOperator's fast paths.
+        boolean partitionLongFastPath = partitionVectors.size() == 1
+                && LongEncoding.isLongEncodable(partitionVectors.get(0));
+        boolean partitionVarCharFastPath = !partitionLongFastPath && partitionVectors.size() == 1
+                && VarCharEncoding.isVarChar(partitionVectors.get(0));
+
         try (IntVector sortedIndices = new SortLimitOperator().sortedIndices(input, sortKeys, allocator)) {
             int pos = 0;
             while (pos < rowCount) {
                 int start = pos;
-                List<Object> partitionKey = extractKey(partitionVectors, sortedIndices.get(pos));
                 pos++;
-                while (pos < rowCount && extractKey(partitionVectors, sortedIndices.get(pos)).equals(partitionKey)) {
-                    pos++;
+                if (partitionLongFastPath) {
+                    FieldVector partitionVector = partitionVectors.get(0);
+                    int firstRow = sortedIndices.get(start);
+                    boolean firstNull = partitionVector.isNull(firstRow);
+                    long firstKey = firstNull ? 0L : LongEncoding.encodeLong(partitionVector, firstRow);
+                    while (pos < rowCount && samePartitionKey(partitionVector, sortedIndices.get(pos), firstNull, firstKey)) {
+                        pos++;
+                    }
+                } else if (partitionVarCharFastPath) {
+                    VarCharVector partitionVector = (VarCharVector) partitionVectors.get(0);
+                    int firstRow = sortedIndices.get(start);
+                    boolean firstNull = partitionVector.isNull(firstRow);
+                    while (pos < rowCount) {
+                        int row = sortedIndices.get(pos);
+                        if (!VarCharEncoding.sameValue(partitionVector, firstRow, firstNull, row, partitionVector.isNull(row))) {
+                            break;
+                        }
+                        pos++;
+                    }
+                } else {
+                    List<Object> partitionKey = extractKey(partitionVectors, sortedIndices.get(start));
+                    while (pos < rowCount && extractKey(partitionVectors, sortedIndices.get(pos)).equals(partitionKey)) {
+                        pos++;
+                    }
                 }
                 processPartition(sortedIndices, start, pos, spec, valueVector, orderVectors, output);
             }
@@ -146,26 +182,68 @@ public final class WindowFunctionOperator {
         return output;
     }
 
+    private static boolean samePartitionKey(FieldVector vector, int row, boolean firstNull, long firstKey) {
+        boolean rowNull = vector.isNull(row);
+        if (rowNull != firstNull) {
+            return false;
+        }
+        return rowNull || LongEncoding.encodeLong(vector, row) == firstKey;
+    }
+
     /** Fills {@code output} for one partition's sorted-position range {@code [start, end)}. */
     private void processPartition(IntVector sortedIndices, int start, int end, WindowFunctionSpec spec,
                                     FieldVector valueVector, List<FieldVector> orderVectors, Object[] output) {
         if (spec.function().isRanking()) {
+            // Same idea as the PARTITION BY fast path in computeValues:
+            // exactly one long-encodable or VARCHAR ORDER BY column needs
+            // only a raw value comparison for tie detection, no
+            // List<Object> per row. More than one order column, or a
+            // column that's neither, falls back to extractKey's boxed
+            // comparison unchanged.
+            boolean orderFastPath = orderVectors.size() == 1 && LongEncoding.isLongEncodable(orderVectors.get(0));
+            boolean orderVarCharFastPath = !orderFastPath && orderVectors.size() == 1
+                    && VarCharEncoding.isVarChar(orderVectors.get(0));
+
             long rowNumber = 0;
             long rank = 0;
             long denseRank = 0;
             List<Object> prevOrderKey = null;
+            boolean havePrev = false;
+            boolean prevNull = false;
+            long prevKey = 0L;
+            int prevRow = -1;
             for (int pos = start; pos < end; pos++) {
                 int originalRow = sortedIndices.get(pos);
                 rowNumber++;
-                List<Object> orderKey = extractKey(orderVectors, originalRow);
-                if (prevOrderKey == null) {
+
+                boolean tiedWithPrev;
+                if (orderFastPath) {
+                    FieldVector orderVector = orderVectors.get(0);
+                    boolean rowNull = orderVector.isNull(originalRow);
+                    long rowKey = rowNull ? 0L : LongEncoding.encodeLong(orderVector, originalRow);
+                    tiedWithPrev = havePrev && rowNull == prevNull && (rowNull || rowKey == prevKey);
+                    prevNull = rowNull;
+                    prevKey = rowKey;
+                } else if (orderVarCharFastPath) {
+                    VarCharVector orderVector = (VarCharVector) orderVectors.get(0);
+                    boolean rowNull = orderVector.isNull(originalRow);
+                    tiedWithPrev = havePrev && VarCharEncoding.sameValue(orderVector, originalRow, rowNull, prevRow, prevNull);
+                    prevNull = rowNull;
+                    prevRow = originalRow;
+                } else {
+                    List<Object> orderKey = extractKey(orderVectors, originalRow);
+                    tiedWithPrev = havePrev && orderKey.equals(prevOrderKey);
+                    prevOrderKey = orderKey;
+                }
+
+                if (!havePrev) {
                     rank = 1;
                     denseRank = 1;
-                } else if (!orderKey.equals(prevOrderKey)) {
+                    havePrev = true;
+                } else if (!tiedWithPrev) {
                     rank = rowNumber; // standard RANK: next distinct value's rank is its row number, leaving a gap over any tied run
                     denseRank++;
                 }
-                prevOrderKey = orderKey;
                 output[originalRow] = switch (spec.function()) {
                     case ROW_NUMBER -> rowNumber;
                     case RANK -> rank;
