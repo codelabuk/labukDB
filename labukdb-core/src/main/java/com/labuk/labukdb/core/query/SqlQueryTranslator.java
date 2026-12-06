@@ -7,9 +7,12 @@ import com.labuk.labukdb.core.execution.ComputedColumnSpec;
 import com.labuk.labukdb.core.execution.ComputedExpr;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.SortKey;
+import com.labuk.labukdb.core.execution.WindowFunction;
+import com.labuk.labukdb.core.execution.WindowFunctionSpec;
 import com.labuk.labukdb.core.planner.ComparisonOp;
 import com.labuk.labukdb.core.planner.Predicate;
 import net.sf.jsqlparser.JSQLParserException;
+import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.DoubleValue;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.Function;
@@ -325,7 +328,8 @@ public final class SqlQueryTranslator {
                 ? shape.columns() : List.of();
 
         return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
-                shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null, shape.computedColumns());
+                shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
+                shape.computedColumns(), shape.windowFunctions());
     }
 
     /**
@@ -383,35 +387,42 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
                 shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(),
-                innerQuery, shape.computedColumns());
+                innerQuery, shape.computedColumns(), shape.windowFunctions());
     }
 
-    /** The columns/predicate/groupBy/aggregates/orderBy/limit/computedColumns shape shared by the plain non-join path and a derived table's outer query -- see {@link #translateDerivedTable}'s own javadoc for why these can't be qualified/joined. */
+    /** The columns/predicate/groupBy/aggregates/orderBy/limit/computedColumns/windowFunctions shape shared by the plain non-join path and a derived table's outer query -- see {@link #translateDerivedTable}'s own javadoc for why these can't be qualified/joined. */
     private record FlatQueryShape(List<String> columns, Predicate predicate, List<String> groupByColumns,
                                    List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit,
-                                   List<ComputedColumnSpec> computedColumns) {
+                                   List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions) {
     }
 
     private static FlatQueryShape buildFlatShape(PlainSelect plainSelect) {
         List<String> columns = new ArrayList<>();
         List<AggregateSpec> aggregates = new ArrayList<>();
         List<ComputedColumnSpec> computedColumns = new ArrayList<>();
+        List<WindowFunctionSpec> windowFunctions = new ArrayList<>();
         for (SelectItem<?> item : plainSelect.getSelectItems()) {
             Expression expr = item.getExpression();
             if (expr instanceof Column column) {
                 columns.add(column.getColumnName());
+            } else if (expr instanceof AnalyticExpression analytic) {
+                windowFunctions.add(toWindowFunctionSpec(analytic, item));
             } else if (expr instanceof Function function) {
                 aggregates.add(toAggregateSpec(function, item));
             } else if (isArithmeticExpression(expr)) {
                 computedColumns.add(toComputedColumnSpec(expr, item, null));
             } else {
                 throw new IllegalArgumentException("Unsupported SELECT item (only plain columns, aggregate "
-                        + "functions, and computed arithmetic expressions are supported): " + expr);
+                        + "functions, window functions, and computed arithmetic expressions are supported): " + expr);
             }
         }
         if (!computedColumns.isEmpty() && !aggregates.isEmpty()) {
             throw new IllegalArgumentException("A computed SELECT expression combined with an aggregate "
                     + "function is not supported yet: " + plainSelect);
+        }
+        if (!windowFunctions.isEmpty() && (!aggregates.isEmpty() || !computedColumns.isEmpty())) {
+            throw new IllegalArgumentException("A window function combined with an aggregate function or a "
+                    + "computed SELECT expression in the same query is not supported yet: " + plainSelect);
         }
 
         Predicate predicate = plainSelect.getWhere() == null ? null : toPredicate(plainSelect.getWhere());
@@ -432,6 +443,9 @@ public final class SqlQueryTranslator {
             throw new IllegalArgumentException("A computed SELECT expression combined with GROUP BY "
                     + "is not supported yet: " + plainSelect);
         }
+        if (!windowFunctions.isEmpty() && !groupByColumns.isEmpty()) {
+            throw new IllegalArgumentException("A window function combined with GROUP BY is not supported yet: " + plainSelect);
+        }
 
         List<SortKey> orderBy = new ArrayList<>();
         if (plainSelect.getOrderByElements() != null) {
@@ -449,7 +463,7 @@ public final class SqlQueryTranslator {
             limit = longLiteral(plainSelect.getLimit().getRowCount());
         }
 
-        return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, computedColumns);
+        return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, computedColumns, windowFunctions);
     }
 
     /** SQL engine, computed SELECT expressions increment 1: {@code +}/{@code -}/{@code *}/{@code /} only -- no scalar functions, no {@code CASE}, no string concatenation. */
@@ -560,6 +574,15 @@ public final class SqlQueryTranslator {
             Expression expr = item.getExpression();
             if (expr instanceof Column column) {
                 joinColumns.add(requireQualifiedColumnName(column, allAliases));
+            } else if (expr instanceof AnalyticExpression) {
+                // Window functions increment 1: single-table only -- a JOIN
+                // (explicit, or a WHERE-clause IN/EXISTS/scalar subquery that
+                // routes a query through this same join-shaped path, see
+                // SqlQuery.windowFunctions' own javadoc) is rejected here, at
+                // translation time, not deferred to execution time the way a
+                // join-compatible computedColumns item is.
+                throw new IllegalArgumentException("A window function combined with a JOIN or a WHERE-clause "
+                        + "IN/EXISTS/scalar subquery is not supported yet (single table only): " + expr);
             } else if (expr instanceof Function function) {
                 aggregates.add(toJoinAggregateSpec(function, item, allAliases));
             } else if (isArithmeticExpression(expr)) {
@@ -660,7 +683,7 @@ public final class SqlQueryTranslator {
         steps.addAll(subquerySteps);
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
-                groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns);
+                groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns, List.of());
     }
 
     private static JoinType joinType(Join join) {
@@ -1294,6 +1317,78 @@ public final class SqlQueryTranslator {
             throw new IllegalArgumentException(aggFunction + " requires exactly one plain column argument: " + function);
         }
         return new AggregateSpec(column.getColumnName(), aggFunction, item.getUnquotedAliasName());
+    }
+
+    /**
+     * Window functions increment 1 -- see {@code execution.WindowFunctionSpec}'s
+     * own javadoc for the exact grammar. {@code getWindowElement()} (an
+     * explicit {@code ROWS}/{@code RANGE BETWEEN} frame) and {@code
+     * getWindowName()} (an {@code OVER <name>} reference to a {@code
+     * WINDOW} clause) are both confirmed, via a real parse, to be {@code
+     * null} for every plain inline {@code OVER(...)} this increment
+     * supports -- each rejected here with a clear error, not silently
+     * ignored.
+     */
+    private static WindowFunctionSpec toWindowFunctionSpec(AnalyticExpression analytic, SelectItem<?> item) {
+        if (item.getAlias() == null) {
+            throw new IllegalArgumentException("A window function requires an alias, e.g. "
+                    + analytic.getName() + "(...) OVER (...) AS name: " + analytic);
+        }
+        if (analytic.getWindowElement() != null) {
+            throw new IllegalArgumentException(
+                    "An explicit window frame (ROWS/RANGE BETWEEN ...) is not supported yet: " + analytic);
+        }
+        if (analytic.getWindowName() != null) {
+            throw new IllegalArgumentException("A named window (OVER <window name>) is not supported yet "
+                    + "-- write the OVER(...) clause inline: " + analytic);
+        }
+        if (analytic.isDistinct()) {
+            throw new IllegalArgumentException("DISTINCT inside a window function is not supported yet: " + analytic);
+        }
+
+        WindowFunction function;
+        try {
+            function = WindowFunction.valueOf(analytic.getName().toUpperCase());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Unsupported window function '" + analytic.getName()
+                    + "' -- supported: ROW_NUMBER, RANK, DENSE_RANK, SUM, COUNT, AVG, MIN, MAX");
+        }
+
+        List<String> partitionBy = new ArrayList<>();
+        if (analytic.getPartitionExpressionList() != null) {
+            for (Object raw : analytic.getPartitionExpressionList()) {
+                if (!(raw instanceof Column column)) {
+                    throw new IllegalArgumentException("PARTITION BY only supports plain columns: " + raw);
+                }
+                partitionBy.add(column.getColumnName());
+            }
+        }
+
+        List<SortKey> orderBy = new ArrayList<>();
+        if (analytic.getOrderByElements() != null) {
+            for (OrderByElement element : analytic.getOrderByElements()) {
+                Expression orderExpr = element.getExpression();
+                if (!(orderExpr instanceof Column column)) {
+                    throw new IllegalArgumentException("ORDER BY inside OVER(...) only supports plain columns: " + orderExpr);
+                }
+                orderBy.add(new SortKey(column.getColumnName(), element.isAsc()));
+            }
+        }
+
+        if (function.isRanking()) {
+            if (analytic.getExpression() != null) {
+                throw new IllegalArgumentException(function + " takes no argument: " + analytic);
+            }
+            if (orderBy.isEmpty()) {
+                throw new IllegalArgumentException(function + " requires an ORDER BY inside OVER(...): " + analytic);
+            }
+            return new WindowFunctionSpec(function, null, partitionBy, orderBy, item.getUnquotedAliasName());
+        }
+
+        if (!(analytic.getExpression() instanceof Column column)) {
+            throw new IllegalArgumentException(function + " requires exactly one plain column argument: " + analytic);
+        }
+        return new WindowFunctionSpec(function, column.getColumnName(), partitionBy, orderBy, item.getUnquotedAliasName());
     }
 
     private static Predicate toPredicate(Expression expr) {

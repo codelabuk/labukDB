@@ -26,33 +26,47 @@ public final class SortLimitOperator {
                                           BufferAllocator allocator) {
         int rowCount = input.getRowCount();
 
-        try (IntVector indices = new IntVector("indices", allocator)) {
-            indices.allocateNew(rowCount);
-            for (int i = 0; i < rowCount; i++) {
-                indices.set(i, i);
-            }
-            indices.setValueCount(rowCount);
-
-            if (!sortKeys.isEmpty() && rowCount > 1) {
-                List<VectorValueComparator<?>> comparators = new ArrayList<>();
-                List<Boolean> ascending = new ArrayList<>();
-                for (SortKey key : sortKeys) {
-                    FieldVector vector = input.getVector(key.column());
-                    VectorValueComparator<?> comparator = attachedComparatorFor(vector);
-                    comparators.add(comparator);
-                    ascending.add(key.ascending());
-                }
-                CompositeKeyComparator combined = new CompositeKeyComparator(comparators, ascending);
-                // IndexSorter<ValueVector>.sort needs *a* vector argument matching the
-                // comparator's declared generic type, but the composite comparator
-                // ignores it — every sub-comparator is already attached to its own
-                // column's vector individually, which is what actually drives compare().
-                new IndexSorter<ValueVector>().sort(input.getVector(sortKeys.get(0).column()), indices, combined);
-            }
-
+        try (IntVector indices = sortedIndices(input, sortKeys, allocator)) {
             long effectiveLimit = limit <= 0 ? rowCount : Math.min(limit, rowCount);
             return project(input, indices, (int) effectiveLimit, allocator);
         }
+    }
+
+    /**
+     * The sorted permutation of {@code input}'s row indices for {@code
+     * sortKeys} alone — no limit, no projection. Caller owns the returned
+     * {@link IntVector} (must close it). Extracted from {@link
+     * #sortAndLimit} so {@code WindowFunctionOperator} can reuse this same
+     * comparator-building logic for its own per-{@code WindowFunctionSpec}
+     * {@code PARTITION BY}+{@code ORDER BY} sort, rather than re-deriving
+     * multi-key comparator composition a second time.
+     */
+    public IntVector sortedIndices(VectorSchemaRoot input, List<SortKey> sortKeys, BufferAllocator allocator) {
+        int rowCount = input.getRowCount();
+        IntVector indices = new IntVector("indices", allocator);
+        indices.allocateNew(rowCount);
+        for (int i = 0; i < rowCount; i++) {
+            indices.set(i, i);
+        }
+        indices.setValueCount(rowCount);
+
+        if (!sortKeys.isEmpty() && rowCount > 1) {
+            List<VectorValueComparator<?>> comparators = new ArrayList<>();
+            List<Boolean> ascending = new ArrayList<>();
+            for (SortKey key : sortKeys) {
+                FieldVector vector = input.getVector(key.column());
+                VectorValueComparator<?> comparator = attachedComparatorFor(vector);
+                comparators.add(comparator);
+                ascending.add(key.ascending());
+            }
+            CompositeKeyComparator combined = new CompositeKeyComparator(comparators, ascending);
+            // IndexSorter<ValueVector>.sort needs *a* vector argument matching the
+            // comparator's declared generic type, but the composite comparator
+            // ignores it — every sub-comparator is already attached to its own
+            // column's vector individually, which is what actually drives compare().
+            new IndexSorter<ValueVector>().sort(input.getVector(sortKeys.get(0).column()), indices, combined);
+        }
+        return indices;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

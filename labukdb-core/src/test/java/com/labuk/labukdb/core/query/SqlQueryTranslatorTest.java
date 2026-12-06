@@ -7,6 +7,8 @@ import com.labuk.labukdb.core.execution.ComputedColumnSpec;
 import com.labuk.labukdb.core.execution.ComputedExpr;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.SortKey;
+import com.labuk.labukdb.core.execution.WindowFunction;
+import com.labuk.labukdb.core.execution.WindowFunctionSpec;
 import com.labuk.labukdb.core.planner.ComparisonOp;
 import com.labuk.labukdb.core.planner.Predicate;
 import org.junit.jupiter.api.Test;
@@ -824,5 +826,119 @@ class SqlQueryTranslatorTest {
         IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
                 () -> SqlQueryTranslator.translate("SELECT ABS(amount) + 1 AS x FROM logs"));
         assertNotNull(thrown.getMessage());
+    }
+
+    // Window functions increment 1.
+
+    @Test
+    void windowFunction_rankingWithPartitionAndOrderBy_parsesIntoWindowFunctions() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a, RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS r FROM t");
+
+        assertEquals(List.of("a"), query.columns());
+        assertEquals(1, query.windowFunctions().size());
+        WindowFunctionSpec spec = query.windowFunctions().get(0);
+        assertEquals(WindowFunction.RANK, spec.function());
+        assertNull(spec.column());
+        assertEquals(List.of("dept"), spec.partitionBy());
+        assertEquals(List.of(new SortKey("salary", false)), spec.orderBy());
+        assertEquals("r", spec.outputName());
+    }
+
+    @Test
+    void windowFunction_aggregateWindowWithColumnArgument_parsesIntoWindowFunctions() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a, SUM(amount) OVER (PARTITION BY dept) AS total FROM t");
+
+        WindowFunctionSpec spec = query.windowFunctions().get(0);
+        assertEquals(WindowFunction.SUM, spec.function());
+        assertEquals("amount", spec.column());
+        assertEquals(List.of("dept"), spec.partitionBy());
+        assertEquals(List.of(), spec.orderBy());
+        assertEquals("total", spec.outputName());
+    }
+
+    @Test
+    void windowFunction_noPartitionBy_parsesAsEmptyPartitionList() {
+        SqlQuery query = SqlQueryTranslator.translate("SELECT a, RANK() OVER (ORDER BY salary) AS r FROM t");
+
+        assertEquals(List.of(), query.windowFunctions().get(0).partitionBy());
+    }
+
+    @Test
+    void windowFunction_multipleInOneSelect_bothParsed() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a, ROW_NUMBER() OVER (ORDER BY x) AS rn, SUM(amount) OVER (PARTITION BY dept) AS total FROM t");
+
+        assertEquals(2, query.windowFunctions().size());
+        assertEquals(WindowFunction.ROW_NUMBER, query.windowFunctions().get(0).function());
+        assertEquals(WindowFunction.SUM, query.windowFunctions().get(1).function());
+    }
+
+    @Test
+    void windowFunction_rankingWithoutOrderBy_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT a, RANK() OVER (PARTITION BY dept) AS r FROM t"));
+        assertTrue(thrown.getMessage().contains("ORDER BY"), thrown.getMessage());
+    }
+
+    @Test
+    void windowFunction_rankingWithArgument_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT a, ROW_NUMBER(amount) OVER (ORDER BY x) AS rn FROM t"));
+        assertTrue(thrown.getMessage().contains("argument"), thrown.getMessage());
+    }
+
+    @Test
+    void windowFunction_explicitFrameClause_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate(
+                        "SELECT a, SUM(amount) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS total FROM t"));
+        assertTrue(thrown.getMessage().contains("frame"), thrown.getMessage());
+    }
+
+    @Test
+    void windowFunction_namedWindowReference_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT a, SUM(amount) OVER w AS total FROM t WINDOW w AS (PARTITION BY dept)"));
+        assertTrue(thrown.getMessage().contains("named window"), thrown.getMessage());
+    }
+
+    @Test
+    void windowFunction_unsupportedFunctionName_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT a, LAG(amount) OVER (ORDER BY x) AS lagged FROM t"));
+        assertTrue(thrown.getMessage().contains("Unsupported window function"), thrown.getMessage());
+    }
+
+    @Test
+    void windowFunction_withoutAlias_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT a, RANK() OVER (ORDER BY x) FROM t"));
+        assertTrue(thrown.getMessage().contains("alias"), thrown.getMessage());
+    }
+
+    @Test
+    void windowFunction_combinedWithGroupBy_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate(
+                        "SELECT dept, RANK() OVER (ORDER BY x) AS r FROM t GROUP BY dept"));
+        assertTrue(thrown.getMessage().contains("GROUP BY"), thrown.getMessage());
+    }
+
+    @Test
+    void windowFunction_combinedWithComputedColumn_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate(
+                        "SELECT a + 1 AS x, RANK() OVER (ORDER BY a) AS r FROM t"));
+        assertTrue(thrown.getMessage().contains("computed"), thrown.getMessage());
+    }
+
+    @Test
+    void windowFunction_inJoin_rejectedWithClearError() {
+        IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate(
+                        "SELECT a.x, RANK() OVER (ORDER BY a.x) AS r FROM orders a JOIN customers b ON a.customer_id = b.id"));
+        assertTrue(thrown.getMessage().contains("JOIN"), thrown.getMessage());
     }
 }

@@ -16,6 +16,7 @@ import com.labuk.labukdb.core.execution.ResidualCondition;
 import com.labuk.labukdb.core.execution.RowDeduplicator;
 import com.labuk.labukdb.core.execution.SortKey;
 import com.labuk.labukdb.core.execution.SortLimitOperator;
+import com.labuk.labukdb.core.execution.WindowFunctionOperator;
 import com.labuk.labukdb.core.format.DataFileRef;
 import com.labuk.labukdb.core.format.DeltaTableFormat;
 import com.labuk.labukdb.core.format.DetectedFormat;
@@ -185,13 +186,24 @@ final class QueryCommand {
             }
 
             boolean hasComputedColumns = !query.computedColumns().isEmpty();
-            if (resolved.needsCombine() || hasComputedColumns) {
+            boolean hasWindowFunctions = !query.windowFunctions().isEmpty();
+            if (resolved.needsCombine() || hasComputedColumns || hasWindowFunctions) {
                 List<String> groupByColumns = resolved.aggregate() != null
                         ? resolved.aggregate().groupByColumns() : List.of();
                 List<AggregateSpec> aggregates = resolved.aggregate() != null
                         ? resolved.aggregate().aggregates() : List.of();
-                List<SortKey> sortKeys = resolved.sort() != null ? resolved.sort().sortKeys() : List.of();
-                long limitValue = resolved.limit() != null ? resolved.limit().limit() : -1;
+                // Window functions need the full, unsorted, unlimited combined
+                // result -- ranking/running values depend on every matching
+                // row, so the outer ORDER BY/LIMIT must apply strictly after
+                // WindowFunctionOperator runs, not before (see that class's
+                // own javadoc for why). query.windowFunctions() is never
+                // combined with GROUP BY/aggregates (rejected at translation
+                // time), so groupByColumns/aggregates above are always empty
+                // here regardless.
+                List<SortKey> sortKeys = hasWindowFunctions ? List.of()
+                        : resolved.sort() != null ? resolved.sort().sortKeys() : List.of();
+                long limitValue = hasWindowFunctions ? -1
+                        : resolved.limit() != null ? resolved.limit().limit() : -1;
 
                 try (VectorSchemaRoot combined = new CombinedQueryExecutor().execute(resolved.files(),
                         resolved.columns(), groupByColumns, aggregates, sortKeys, limitValue, allocator)) {
@@ -199,12 +211,23 @@ final class QueryCommand {
                             ? new ComputedColumnOperator().project(combined, query.columns(), query.computedColumns(), allocator)
                             : combined;
                     try {
+                        if (hasWindowFunctions) {
+                            VectorSchemaRoot windowed = new WindowFunctionOperator()
+                                    .apply(result, query.columns(), query.windowFunctions(), allocator);
+                            result = windowed;
+                            if (!query.orderBy().isEmpty() || query.limit() >= 0) {
+                                VectorSchemaRoot sorted = new SortLimitOperator()
+                                        .sortAndLimit(windowed, query.orderBy(), query.limit(), allocator);
+                                windowed.close();
+                                result = sorted;
+                            }
+                        }
                         printHeader(result);
                         printRows(result, result.getRowCount());
                         System.out.println();
                         System.out.println(result.getRowCount() + " row(s)");
                     } finally {
-                        if (hasComputedColumns) {
+                        if (result != combined) {
                             result.close();
                         }
                     }
@@ -353,7 +376,7 @@ final class QueryCommand {
 
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
                 finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom(),
-                finalComputedColumns));
+                finalComputedColumns, query.windowFunctions()));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
@@ -743,6 +766,14 @@ final class QueryCommand {
             throw new IllegalArgumentException("A computed SELECT expression inside a UNION branch or a "
                     + "derived table's inner query is not supported yet: " + query.table());
         }
+        // Window functions increment 1: same narrower-than-parsing execution
+        // boundary as computedColumns above -- a UNION branch or a derived
+        // table's inner query reject a window function with a clear error
+        // rather than silently dropping it.
+        if (!query.windowFunctions().isEmpty()) {
+            throw new IllegalArgumentException("A window function inside a UNION branch or a "
+                    + "derived table's inner query is not supported yet: " + query.table());
+        }
         LogicalPlan plan = RuleBasedOptimizer.DEFAULT.optimize(LogicalPlanBuilder.build(query));
 
         if (!query.joins().isEmpty()) {
@@ -888,6 +919,11 @@ final class QueryCommand {
         if (!query.computedColumns().isEmpty()) {
             throw new IllegalArgumentException(
                     "A computed SELECT expression in a derived table's outer query is not supported yet: " + query.baseAlias());
+        }
+        // Window functions increment 1: same boundary as computedColumns above.
+        if (!query.windowFunctions().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "A window function in a derived table's outer query is not supported yet: " + query.baseAlias());
         }
         Optional<VectorSchemaRoot> innerResult = materializeForUnion(query.derivedFrom(), catalog, parsed, allocator);
         if (innerResult.isEmpty()) {

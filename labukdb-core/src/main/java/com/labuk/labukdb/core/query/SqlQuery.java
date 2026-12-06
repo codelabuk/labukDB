@@ -4,6 +4,7 @@ import com.labuk.labukdb.core.execution.AggregateSpec;
 import com.labuk.labukdb.core.execution.ComputedColumnSpec;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.SortKey;
+import com.labuk.labukdb.core.execution.WindowFunctionSpec;
 import com.labuk.labukdb.core.planner.ComparisonOp;
 import com.labuk.labukdb.core.planner.Predicate;
 
@@ -85,12 +86,31 @@ import java.util.List;
  *              with a clear error at execution time instead of silently
  *              dropping the computed columns — a deliberately narrower
  *              scope than parsing alone would suggest, not an oversight.
+ * @param windowFunctions window functions increment 1: a SELECT item
+ *              shaped {@code <function>(...) OVER (PARTITION BY ... ORDER
+ *              BY ...)} — see {@code execution.WindowFunctionSpec}'s own
+ *              javadoc for the exact grammar supported (no explicit frame
+ *              clause, no named window). Never combined with {@code
+ *              groupByColumns}/{@code aggregates}/{@code computedColumns}
+ *              (rejected at translation time, same discipline as {@code
+ *              computedColumns}'s own rule above). Narrower still than
+ *              {@code computedColumns}: always empty for a join-shaped
+ *              query (including one that only took the join-shaped path
+ *              because of an {@code IN}/{@code EXISTS}/scalar subquery in
+ *              {@code WHERE} — rejected at translation time, not just
+ *              execution time, since a window function's own correctness
+ *              never depends on {@code TableFormat} access the way a
+ *              scalar subquery's resolution does). {@code
+ *              core.cli.QueryCommand} additionally rejects a non-empty
+ *              list here for a UNION branch or a derived table's inner or
+ *              outer query, mirroring {@code computedColumns}'s identical
+ *              execution-time boundary.
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
                         List<SortKey> orderBy, long limit, List<JoinStep> joins,
                         List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom,
-                        List<ComputedColumnSpec> computedColumns) {
+                        List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions) {
 
     /**
      * One step of a left-deep join chain: joins the table/alias

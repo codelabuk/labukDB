@@ -1,10 +1,13 @@
 package com.labuk.labukdb.core.logical;
 
 import com.labuk.labukdb.core.execution.ComputedColumnOperator;
+import com.labuk.labukdb.core.execution.WindowFunctionOperator;
 import com.labuk.labukdb.core.query.SqlQuery;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Wraps an already-translated {@link SqlQuery} (parsed and validated by
@@ -30,18 +33,33 @@ public final class LogicalPlanBuilder {
         if (!query.groupByColumns().isEmpty() || !query.aggregates().isEmpty()) {
             plan = new Aggregate(plan, query.groupByColumns(), query.aggregates());
         }
-        if (!query.orderBy().isEmpty()) {
-            plan = new Sort(plan, query.orderBy());
+        // Window functions increment 1: query.orderBy()/query.limit() may
+        // reference a window function's own output alias, which isn't a
+        // physical column at all (and even when it isn't, the outer ORDER
+        // BY/LIMIT still must apply strictly after WindowFunctionOperator
+        // runs -- see that class's own javadoc). core.cli.QueryCommand
+        // applies both directly via SortLimitOperator once the window
+        // operator's output exists, instead of through this Sort/Limit
+        // node -- building one here would make PushProjectIntoScan widen
+        // pruning to include a column that may not physically exist, and
+        // would apply the sort/limit at the wrong point in the pipeline
+        // regardless.
+        if (query.windowFunctions().isEmpty()) {
+            if (!query.orderBy().isEmpty()) {
+                plan = new Sort(plan, query.orderBy());
+            }
+            if (query.limit() >= 0) {
+                plan = new Limit(plan, query.limit());
+            }
         }
-        if (query.limit() >= 0) {
-            plan = new Limit(plan, query.limit());
-        }
-        // SQL engine, computed SELECT expressions increment 1: query.columns()
-        // alone never lists a computed expression's own operand columns --
+        // SQL engine, computed SELECT expressions increment 1 / window
+        // functions increment 1: query.columns() alone never lists a
+        // computed expression's or window function's own operand columns --
         // widen pruning so PushProjectIntoScan still decodes them, even when
         // none of them is otherwise in the plain SELECT list.
-        List<String> extraColumnsNeeded = List.copyOf(ComputedColumnOperator.operandColumns(query.computedColumns()));
-        return new Project(plan, query.columns(), extraColumnsNeeded);
+        Set<String> extraColumnsNeeded = new LinkedHashSet<>(ComputedColumnOperator.operandColumns(query.computedColumns()));
+        extraColumnsNeeded.addAll(WindowFunctionOperator.operandColumns(query.windowFunctions()));
+        return new Project(plan, query.columns(), List.copyOf(extraColumnsNeeded));
     }
 
     /**
