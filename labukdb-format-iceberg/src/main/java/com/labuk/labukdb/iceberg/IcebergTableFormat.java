@@ -119,7 +119,14 @@ public final class IcebergTableFormat implements TableFormat {
             return new NormalizedSnapshot(-1L, table.schema().toString(), partitionColumnNames(), files);
         }
 
-        try (CloseableIterable<FileScanTask> tasks = scan.planFiles()) {
+        // Scan#includeColumnStats() is required here, confirmed empirically
+        // (not assumed): TableScanContext#returnColumnStats() defaults to
+        // false, so without this, every FileScanTask.file().lowerBounds()/
+        // upperBounds()/nullValueCounts() comes back null regardless of
+        // what was actually committed -- a scan-time planning decision, not
+        // a storage fact, and the reason IcebergFileStats#toStatsJson would
+        // otherwise silently see "no stats" for every real file.
+        try (CloseableIterable<FileScanTask> tasks = scan.includeColumnStats().planFiles()) {
             for (FileScanTask task : tasks) {
                 files.add(toDataFileRef(task.file()));
             }
@@ -145,7 +152,7 @@ public final class IcebergTableFormat implements TableFormat {
                 file.path().toString(),
                 parsePartitionPath(partitionPath),
                 file.fileSizeInBytes(),
-                null); // Iceberg's column-level stats aren't in AddFile.stats' JSON shape; not mapped here yet.
+                IcebergFileStats.toStatsJson(file, table.schema()));
     }
 
     /**

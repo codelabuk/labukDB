@@ -57,7 +57,7 @@ Three decisions drive the whole layout:
 | Module | Packages | Depends on | Produces |
 |---|---|---|---|
 | `labukdb-core` | `log/`, `planner/`, `decode/`, `encode/`, `execution/`, `format/`, `query/`, `logical/`, `catalog/`, `storage/` | — | embeddable library jar |
-| `labukdb-format-iceberg` | `IcebergTableFormat` (reads); `IcebergTableWriter`/`IcebergTableMerger`/`IcebergCompactor`/`IcebergVacuum` (writes); path-based (`HadoopTables`) or catalog-based (`Catalog`/`TableIdentifier`, including REST catalogs via `IcebergRestConfiguration`) | `labukdb-core`, `iceberg-core` | library jar — optional for a pure `labukdb-core` embedder, required by `cli`/`flight` |
+| `labukdb-format-iceberg` | `IcebergTableFormat` (reads); `IcebergTableWriter`/`IcebergTableMerger`/`IcebergCompactor`/`IcebergVacuum`/`IcebergManifestCompactor` (writes/maintenance); `IcebergFileStats` (real column bounds, write + read side); path-based (`HadoopTables`) or catalog-based (`Catalog`/`TableIdentifier`, including REST catalogs via `IcebergRestConfiguration`) | `labukdb-core`, `iceberg-core` | library jar — optional for a pure `labukdb-core` embedder, required by `cli`/`flight` |
 | `labukdb-flight` | `flight/` — `GetFlightInfo`/`DoGet`/`DoPut`/`ListFlights` | `labukdb-core`, `labukdb-format-iceberg` | library jar |
 | `labukdb-server-app` | bootstraps `LabukDbServerApp` | `labukdb-core`, `labukdb-flight` | shaded standalone server jar |
 | `labukdb-cli` | `cli/` — the `labukdb` binary | `labukdb-core`, `labukdb-format-iceberg` | shaded CLI executable |

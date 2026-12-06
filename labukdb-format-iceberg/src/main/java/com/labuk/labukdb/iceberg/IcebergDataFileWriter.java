@@ -45,7 +45,7 @@ final class IcebergDataFileWriter {
         return DataFiles.builder(table.spec())
                 .withPath(dataFileLocation.raw())
                 .withFileSizeInBytes(fileSize(dataFileLocation))
-                .withRecordCount(batch.getRowCount())
+                .withMetrics(IcebergFileStats.computeMetrics(batch, table.schema()))
                 .withPartitionPath(partitionPath)
                 .build();
     }

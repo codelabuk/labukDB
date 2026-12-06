@@ -389,7 +389,7 @@ public final class ArrowToParquetWriter {
      * is always an epoch count in the declared unit regardless of
      * timezone), so no separate timezone handling is needed here.
      */
-    private static long toMicros(long value, TimeUnit unit) {
+    public static long toMicros(long value, TimeUnit unit) {
         return switch (unit) {
             case SECOND -> value * 1_000_000L;
             case MILLISECOND -> value * 1_000L;

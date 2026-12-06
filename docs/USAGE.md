@@ -44,11 +44,21 @@ without saying which one it is. A few real differences to know about:
   deliberate v1 simplification so Iceberg doesn't need its own parallel
   per-file-streaming implementation. Correctness isn't affected; very
   large Iceberg result sets just won't stream incrementally yet.
-- **File-stats pruning doesn't apply to Iceberg files yet** (only
-  partition-value pruning does) — Iceberg's own column-level stats
-  aren't mapped into the shape the pruner reads today. Files are kept
-  rather than wrongly skipped, so this is a missed optimization, not a
-  correctness gap.
+- **File-stats pruning applies to Iceberg files too, as of #19.**
+  `IcebergFileStats` computes real column bounds/null-counts when a file
+  is written and decodes Iceberg's own native bounds back into the same
+  stats shape `FileStatsPruner` already reads for Delta — a predicate
+  outside a file's real value range skips that file before it's opened,
+  the same as Delta. One gap, named: Decimal and nested (`List`/`Map`/
+  `Struct`) columns get no min/max, matching `FileStatsCollector`'s own
+  Delta-side scope exactly — those columns are kept rather than wrongly
+  skipped (correctness isn't affected).
+- **Manifest compaction (#20)** is available via `IcebergManifestCompactor
+  .rewrite(...)`, a thin wrapper over `Table.rewriteManifests()` — merges
+  many small manifests into fewer, larger ones without changing which
+  data files are live. Not wired into incremental writes automatically;
+  call it explicitly when a table has accumulated many small manifests
+  (one per append, with no auto-merge-on-commit configured).
 
 ### Iceberg via a REST catalog
 
@@ -570,8 +580,7 @@ instead of a path; see
 CLI/Flight-level `icebergrest://` convenience built on top of this same
 constructor. See [Delta vs. Iceberg](#delta-vs-iceberg) above for the
 real differences (append-only writes, `atVersion`'s `snapshotId`
-semantics, no file-stats pruning yet) — all apply here too, not just to
-the CLI/Flight paths.
+semantics) — all apply here too, not just to the CLI/Flight paths.
 
 ### Writing
 
