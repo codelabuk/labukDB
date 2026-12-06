@@ -1,7 +1,10 @@
 package com.labuk.labukdb.core.decode;
 
+import com.labuk.labukdb.core.planner.ComparisonOp;
+import com.labuk.labukdb.core.planner.Predicate;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.hadoop.conf.Configuration;
@@ -19,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -155,6 +159,41 @@ class NestedTypeDecoderTest {
             assertEquals(2, root.getSchema().getFields().size());
             assertNotNull(root.getVector("id"));
             assertNotNull(root.getVector("embedding"));
+        }
+    }
+
+    /**
+     * #39: the primitive column ({@code id}) decodes via {@code
+     * DecodedPrimitiveColumn}/{@code ColumnReader} while the nested column
+     * ({@code embedding}) still decodes via a {@code Group}-based {@code
+     * RecordReader}, in lockstep over the same row group. A residual
+     * predicate on the primitive column, with a nested column also in the
+     * output, is the one combination that would surface a desync bug
+     * between the two readers (the nested reader must still be advanced
+     * for a row that fails the predicate, or every later row's nested
+     * value would be read from the wrong position).
+     */
+    @Test
+    void mixedPrimitiveAndNestedColumns_predicateOnPrimitiveColumn_nestedValuesStayAligned(
+            @TempDir Path tempDir) throws Exception {
+        File file = writeEmbeddingFile(tempDir);
+
+        Predicate predicate = Predicate.compare("id", ComparisonOp.EQ, "doc-2");
+        try (VectorSchemaRoot root = new ParquetToArrowReader()
+                .read(file, allocator, List.of("id", "embedding"), predicate, Map.of())) {
+
+            assertEquals(1, root.getRowCount(), "only doc-2 should survive the predicate");
+            VarCharVector ids = (VarCharVector) root.getVector("id");
+            assertEquals("doc-2", new String(ids.get(0), StandardCharsets.UTF_8));
+
+            ListVector embeddings = (ListVector) root.getVector("embedding");
+            List<?> survivorEmbedding = embeddings.getObject(0);
+            assertEquals(3, survivorEmbedding.size());
+            assertEquals(0.4f, (Float) survivorEmbedding.get(0), 0.0001f,
+                    "must be doc-2's own embedding [0.4,0.5,0.6], not doc-1's -- a reader-desync bug "
+                            + "would read doc-1's leftover nested value here instead");
+            assertEquals(0.5f, (Float) survivorEmbedding.get(1), 0.0001f);
+            assertEquals(0.6f, (Float) survivorEmbedding.get(2), 0.0001f);
         }
     }
 

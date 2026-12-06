@@ -19,7 +19,8 @@ flowchart TB
     subgraph DECODE["decode/ — Parquet → Arrow (file now opened)"]
         PTAR["ParquetToArrowReader<br/>(local File or remote<br/>Hadoop InputFile)"]
         RGP["RowGroupPruner<br/>(③ Parquet footer stats —<br/>one file open, header only)"]
-        GPE["GroupPredicateEvaluator<br/>(④ per-row residual filter,<br/>fused with decode — failing<br/>rows never enter Arrow vectors)"]
+        DPC["DecodedPrimitiveColumn<br/>(ColumnReader → Arrow,<br/>no Group/boxing for<br/>primitive columns)"]
+        GPE["PredicateMatcher<br/>(④ per-row residual filter,<br/>fused with decode — failing<br/>rows never enter Arrow vectors)"]
         PVA["PartitionValueAppender<br/>(fills partition columns as<br/>constants — not in the<br/>physical Parquet file)"]
         NTD["NestedTypeDecoder<br/>(LIST/MAP/STRUCT, any nesting<br/>depth — read side)"]
         ITC["Int96TimestampCodec<br/>(legacy Spark timestamp<br/>encoding → Instant UTC)"]
@@ -38,15 +39,16 @@ flowchart TB
     SCANPLAN -- "one call per<br/>surviving file" --> PTAR
 
     PTAR -- "③ skipNextRowGroup()<br/>for pruned row groups" --> RGP
+    PTAR -- "decode primitive columns,<br/>no Group at all" --> DPC
     PTAR -- "④ residual filter,<br/>fused with decode" --> GPE
     PTAR -- "reconstruct partition<br/>columns as constants" --> PVA
-    PTAR -- "decode LIST/MAP/STRUCT<br/>columns" --> NTD
+    PTAR -- "decode LIST/MAP/STRUCT<br/>columns (lockstep with DPC)" --> NTD
     PTAR -- "decode INT96 timestamps" --> ITC
     PTAR -- "decode DECIMAL<br/>(4 legal physical encodings)" --> DCC
     PTAR -- "cache schema by path<br/>(local only)" --> PFC
 ```
 
-**The flow**: a `Snapshot`/`NormalizedSnapshot` — the live file list and schema for one table version, already resolved by `log/` or `format/` — goes into `QueryPlanner`, which does everything inside `planner/` *without opening a single data file*. `PartitionPruner` throws out files whose partition values can't match the query's filter; `FileStatsPruner` does the same using each file's own min/max column statistics, already recorded in the log or manifest. Alongside that, `PartitionValueSubstituter` rewrites the filter to fold out partition-column clauses into constants per file (since those columns don't physically exist inside the Parquet file itself), and `PredicateColumns` works out which columns the filter actually touches, so they get decoded later even if they're not in the `SELECT` list. All of that produces a `ScanPlan`/`NormalizedScanPlan` — the final surviving file list, plus whatever filter is left to check row by row. From there, `decode/` takes over, one file at a time, through `ParquetToArrowReader`: `RowGroupPruner` skips whole row groups using the Parquet file's own footer statistics (the first point any file is actually opened, but only its footer), then `GroupPredicateEvaluator` checks the remaining filter against each row as it's decoded — a row that fails never gets materialized into an Arrow vector at all. In that same decode pass, `PartitionValueAppender` fills in the partition columns as constants, `NestedTypeDecoder` handles any `LIST`/`MAP`/`STRUCT` columns, `Int96TimestampCodec` and `DecimalCodec` handle their respective legacy/precision-sensitive types, and `ParquetFooterCache` avoids re-reading the same file's schema footer on a later query.
+**The flow**: a `Snapshot`/`NormalizedSnapshot` — the live file list and schema for one table version, already resolved by `log/` or `format/` — goes into `QueryPlanner`, which does everything inside `planner/` *without opening a single data file*. `PartitionPruner` throws out files whose partition values can't match the query's filter; `FileStatsPruner` does the same using each file's own min/max column statistics, already recorded in the log or manifest. Alongside that, `PartitionValueSubstituter` rewrites the filter to fold out partition-column clauses into constants per file (since those columns don't physically exist inside the Parquet file itself), and `PredicateColumns` works out which columns the filter actually touches, so they get decoded later even if they're not in the `SELECT` list. All of that produces a `ScanPlan`/`NormalizedScanPlan` — the final surviving file list, plus whatever filter is left to check row by row. From there, `decode/` takes over, one file at a time, through `ParquetToArrowReader`: `RowGroupPruner` skips whole row groups using the Parquet file's own footer statistics (the first point any file is actually opened, but only its footer). Primitive columns decode via `DecodedPrimitiveColumn`, reading straight off parquet-mr's `ColumnReader` into Arrow vectors with no Parquet `Group`/boxing involved at all; nested (`LIST`/`MAP`/`STRUCT`) columns still decode via a `Group`-based reader (scoped to just those columns, run in lockstep with the primitive readers over the same row group) through `NestedTypeDecoder`. `PredicateMatcher` checks the remaining filter against each row as it's decoded, sourcing values from whichever of the two the referenced column came from (a predicate only ever references primitive columns) — a row that fails never gets materialized into an Arrow vector at all. In that same decode pass, `PartitionValueAppender` fills in the partition columns as constants, `Int96TimestampCodec` and `DecimalCodec` handle their respective legacy/precision-sensitive types, and `ParquetFooterCache` avoids re-reading the same file's schema footer on a later query.
 
 **Four pruning levels, cheapest first** — ① and ② never open a file at all; ③ opens one file's footer only; ④ is fused with decode itself, zero extra materialization.
 

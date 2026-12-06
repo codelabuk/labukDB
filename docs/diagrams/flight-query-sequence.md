@@ -63,7 +63,7 @@ sequenceDiagram
         EXEC->>EXEC: decode every file, concatenate,<br/>optionally aggregate, optionally sort+limit
     else ScanTicket
         DFP->>EXEC: ParquetToArrowReader.read(dataFile,<br/>columns, residualPredicate, partitionValues)
-        EXEC->>EXEC: ③ RowGroupPruner (footer stats) —<br/>④ GroupPredicateEvaluator (per-row,<br/>fused with decode) — NestedTypeDecoder<br/>(LIST/MAP/STRUCT) — Int96TimestampCodec —<br/>DecimalCodec — PartitionValueAppender
+        EXEC->>EXEC: ③ RowGroupPruner (footer stats) —<br/>DecodedPrimitiveColumn (ColumnReader → Arrow,<br/>no Group) — ④ PredicateMatcher (per-row,<br/>fused with decode) — NestedTypeDecoder<br/>(LIST/MAP/STRUCT, lockstep) — Int96TimestampCodec —<br/>DecimalCodec — PartitionValueAppender
     end
 
     EXEC-->>DFP: VectorSchemaRoot

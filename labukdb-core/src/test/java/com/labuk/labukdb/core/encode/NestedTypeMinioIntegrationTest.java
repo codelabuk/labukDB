@@ -1,10 +1,14 @@
 package com.labuk.labukdb.core.encode;
 
 import com.labuk.labukdb.core.decode.ParquetToArrowReader;
+import com.labuk.labukdb.core.planner.ComparisonOp;
+import com.labuk.labukdb.core.planner.Predicate;
 import com.labuk.labukdb.core.storage.MinioConfiguration;
 import com.labuk.labukdb.core.storage.TableLocation;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.MapVector;
 import org.apache.arrow.vector.complex.StructVector;
@@ -174,6 +178,75 @@ class NestedTypeMinioIntegrationTest {
             Map<?, ?> firstEntry = (Map<?, ?>) entries.get(0);
             assertEquals("height", firstEntry.get("key").toString());
             assertEquals(180, ((Number) firstEntry.get("value")).intValue());
+        }
+    }
+
+    /**
+     * #39 (vectorized/de-boxed decode): the one combination the local-only
+     * tests in {@code NestedTypeDecoderTest} can't prove on their own --
+     * primitive columns (decoded via {@code DecodedPrimitiveColumn}/{@code
+     * ColumnReader}, no {@code Group} at all) and a nested {@code STRUCT}
+     * column (still {@code Group}-based, run in lockstep) read together,
+     * with a residual predicate on a primitive column, against a real
+     * remote filesystem rather than a local temp file.
+     */
+    @Test
+    void mixedPrimitiveAndStructColumns_withPredicate_roundTripsOverRealMinio() throws Exception {
+        Field idField = new Field("id", FieldType.notNullable(new ArrowType.Int(64, true)), null);
+        Field labelField = new Field("label", FieldType.notNullable(ArrowType.Utf8.INSTANCE), null);
+        Field nameField = new Field("name", FieldType.nullable(ArrowType.Utf8.INSTANCE), null);
+        Field ageField = new Field("age", FieldType.nullable(new ArrowType.Int(32, true)), null);
+        Field personField = new Field("person", FieldType.nullable(ArrowType.Struct.INSTANCE),
+                List.of(nameField, ageField));
+        String dataFileUri = testRootUri + "/mixed.parquet";
+
+        try (VectorSchemaRoot batch = VectorSchemaRoot.create(
+                new Schema(List.of(idField, labelField, personField)), allocator)) {
+            batch.allocateNew();
+            BigIntVector idVector = (BigIntVector) batch.getVector("id");
+            VarCharVector labelVector = (VarCharVector) batch.getVector("label");
+            StructVector person = (StructVector) batch.getVector("person");
+            NullableStructWriter writer = person.getWriter();
+
+            idVector.setSafe(0, 1L);
+            labelVector.setSafe(0, "row-1".getBytes(StandardCharsets.UTF_8));
+            writer.setPosition(0);
+            writer.start();
+            writeVarCharNamed(writer, "name", "Ada");
+            writer.integer("age").writeInt(30);
+            writer.end();
+
+            idVector.setSafe(1, 2L);
+            labelVector.setSafe(1, "row-2".getBytes(StandardCharsets.UTF_8));
+            writer.setPosition(1);
+            writer.start();
+            writeVarCharNamed(writer, "name", "Grace");
+            writer.integer("age").writeInt(45);
+            writer.end();
+
+            writer.setValueCount(2);
+            batch.setRowCount(2);
+
+            new ArrowToParquetWriter().write(TableLocation.forRemote(dataFileUri, conf), batch);
+        }
+
+        Predicate predicate = Predicate.compare("id", ComparisonOp.EQ, 2L);
+        try (VectorSchemaRoot result = new ParquetToArrowReader().read(
+                TableLocation.forRemote(dataFileUri, conf), allocator, null, predicate, Map.of())) {
+            assertEquals(1, result.getRowCount(), "only id=2 should survive the predicate");
+
+            BigIntVector resultId = (BigIntVector) result.getVector("id");
+            VarCharVector resultLabel = (VarCharVector) result.getVector("label");
+            assertEquals(2L, resultId.get(0));
+            assertEquals("row-2", new String(resultLabel.get(0), StandardCharsets.UTF_8));
+
+            StructVector resultPerson = (StructVector) result.getVector("person");
+            Map<?, ?> row0 = (Map<?, ?>) resultPerson.getObject(0);
+            assertEquals("Grace", row0.get("name").toString(),
+                    "must be row-2's own struct value, not row-1's -- a lockstep "
+                            + "desync bug between the primitive and nested readers would "
+                            + "read the wrong row's struct here");
+            assertEquals(45, ((Number) row0.get("age")).intValue());
         }
     }
 }

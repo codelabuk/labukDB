@@ -5,6 +5,7 @@ import com.labuk.labukdb.core.planner.Predicate;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.hadoop.conf.Configuration;
@@ -203,6 +204,72 @@ class ParquetToArrowReaderTest {
             for (int i = 0; i < viaFile.getRowCount(); i++) {
                 assertEquals(fileAmounts.get(i), inputFileAmounts.get(i));
             }
+        }
+    }
+
+    // --- #39 (vectorized/column-at-a-time decode): a nullable INT32 column
+    // exercises definition-level null detection and the INT32-widened-to-
+    // Long predicate parity GroupPredicateEvaluator used to provide — both
+    // now sourced from DecodedPrimitiveColumn instead of a decoded Group. ---
+
+    private static final String NULLABLE_SCHEMA_STRING =
+            "message nullable_test { required int64 id; optional int32 score; }";
+
+    private File writeNullableScoreFile(Path tempDir) throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType(NULLABLE_SCHEMA_STRING);
+        File file = tempDir.resolve("nullable.parquet").toFile();
+
+        Configuration conf = new Configuration();
+        GroupWriteSupport.setSchema(schema, conf);
+        org.apache.hadoop.fs.Path hadoopPath = new org.apache.hadoop.fs.Path(file.getAbsolutePath());
+
+        try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(hadoopPath)
+                .withConf(conf).withType(schema).withCompressionCodec(CompressionCodecName.SNAPPY).build()) {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            // id=0 score=10, id=1 score=NULL, id=2 score=25, id=3 score=NULL, id=4 score=30
+            int[] scores = {10, -1, 25, -1, 30};
+            for (int i = 0; i < scores.length; i++) {
+                Group group = factory.newGroup().append("id", (long) i);
+                if (scores[i] >= 0) {
+                    group.append("score", scores[i]);
+                }
+                writer.write(group);
+            }
+        }
+        return file;
+    }
+
+    @Test
+    void nullableInt32Column_nullsPreservedWhenUnfiltered(@TempDir Path tempDir) throws Exception {
+        File file = writeNullableScoreFile(tempDir);
+
+        try (VectorSchemaRoot root = new ParquetToArrowReader().read(file, allocator, null, null)) {
+            assertEquals(5, root.getRowCount());
+            IntVector scores = (IntVector) root.getVector("score");
+            assertFalse(scores.isNull(0));
+            assertEquals(10, scores.get(0));
+            assertTrue(scores.isNull(1), "score for id=1 was never written, must decode as null");
+            assertFalse(scores.isNull(2));
+            assertEquals(25, scores.get(2));
+            assertTrue(scores.isNull(3));
+            assertFalse(scores.isNull(4));
+            assertEquals(30, scores.get(4));
+        }
+    }
+
+    @Test
+    void nullableInt32Column_predicateAgainstLongLiteral_widensCorrectlyAndExcludesNulls(@TempDir Path tempDir) throws Exception {
+        File file = writeNullableScoreFile(tempDir);
+
+        // Literal is a Long, column is physically INT32 — DecodedPrimitiveColumn.predicateValue()
+        // must widen INT32 to long the same way GroupPredicateEvaluator.readValue used to, or this
+        // comparison would never match anything.
+        Predicate predicate = Predicate.compare("score", ComparisonOp.GTE, 25L);
+        try (VectorSchemaRoot root = new ParquetToArrowReader().read(file, allocator, null, predicate)) {
+            assertEquals(2, root.getRowCount(), "score>=25 matches id=2 (25) and id=4 (30); NULLs never match");
+            BigIntVector ids = (BigIntVector) root.getVector("id");
+            assertEquals(2L, ids.get(0));
+            assertEquals(4L, ids.get(1));
         }
     }
 }

@@ -15,8 +15,8 @@ import java.util.Map;
  * <b>This exists to fix a real correctness gap, not just as an
  * optimization.</b> Without it, a residual predicate handed to the decode
  * layer could still contain a comparison on a partition column — a column
- * that does not exist in the physical Parquet file at all — and
- * {@code GroupPredicateEvaluator} would throw trying to look it up.
+ * that does not exist in the physical Parquet file at all — and the
+ * decode-layer predicate evaluator would throw trying to look it up.
  * Folding those comparisons away before decode ever sees them is what
  * makes {@code level = "ERROR" AND amount > 2} — filtering on both a
  * partition column and a physical column in the same query — actually

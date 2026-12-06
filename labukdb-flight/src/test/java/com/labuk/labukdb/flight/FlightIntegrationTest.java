@@ -188,8 +188,9 @@ class FlightIntegrationTest {
         // column — this exercises both PartitionValueAppender (reconstructing
         // it as a constant per row) AND PartitionValueSubstituter (since the
         // predicate below ALSO filters on "level", which must be folded away
-        // before it reaches decode, or GroupPredicateEvaluator would throw
-        // trying to find a "level" field in a file that doesn't have one).
+        // before it reaches decode, or the decode-layer predicate evaluator
+        // would throw trying to find a "level" field in a file that doesn't
+        // have one).
         String queryJson = "{"
                 + "\"tableRoot\":" + MAPPER.writeValueAsString(tableRoot.toAbsolutePath().toString()) + ","
                 + "\"columns\":[\"level\",\"message\",\"amount\"],"

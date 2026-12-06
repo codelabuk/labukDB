@@ -13,8 +13,7 @@ import java.util.Set;
  * {@code columns: ["company", "title"]} with a predicate on
  * {@code is_active} would previously build a Parquet read schema with
  * only {@code company} and {@code title}, then try to evaluate
- * {@code is_active = false} in {@link
- * com.labuk.labukdb.core.decode.GroupPredicateEvaluator} against a row
+ * {@code is_active = false} against a row
  * that never had {@code is_active} decoded into it — producing
  * {@code InvalidRecordException: is_active not found in message
  * spark_schema}.

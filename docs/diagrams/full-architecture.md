@@ -85,7 +85,7 @@ flowchart TB
     QP --> PP --> FSP --> PVS
 
     subgraph DECODEENC["decode/ + encode/ — the only place a Parquet file is actually opened"]
-        PAR["ParquetToArrowReader<br/>(+ RowGroupPruner, GroupPredicateEvaluator,<br/>NestedTypeDecoder, DecimalCodec)"]:::decodeNode
+        PAR["ParquetToArrowReader<br/>(+ RowGroupPruner, DecodedPrimitiveColumn,<br/>PredicateMatcher, NestedTypeDecoder, DecimalCodec)"]:::decodeNode
         ATP["ArrowToParquetWriter<br/>+ FileStatsCollector"]:::decodeNode
     end
 
@@ -138,7 +138,7 @@ flowchart TB
 
 **The SQL engine only exists on one of the two read paths.** `--sql` text goes through `SqlQueryTranslator` → a `LogicalPlan` tree → `RuleBasedOptimizer` → `LogicalPlanExecutor`, which resolves the (possibly multi-table, possibly decorrelated-subquery) plan into the files each table actually needs to scan. Flight's own query protocol is a separate, pre-decomposed JSON shape — it never goes through the SQL translator at all, by design (mapping it onto the same `LogicalPlan` is named future work in the SQL-engine diagram, not done here). Either way, both paths converge on the exact same `planner/` → `decode/` → `execution/` machinery underneath.
 
-**Pruning happens three times, each cheaper than the last.** `QueryPlanner` runs `PartitionPruner` (exact match against partition values already in the log) and `FileStatsPruner` (min/max range check against file stats already in the log) *before a single Parquet file is opened*. Only files that survive both get decoded at all — `ParquetToArrowReader` does the final, exact row-level filtering (`GroupPredicateEvaluator`, fused with decode) on whatever's left.
+**Pruning happens three times, each cheaper than the last.** `QueryPlanner` runs `PartitionPruner` (exact match against partition values already in the log) and `FileStatsPruner` (min/max range check against file stats already in the log) *before a single Parquet file is opened*. Only files that survive both get decoded at all — `ParquetToArrowReader` does the final, exact row-level filtering (`PredicateMatcher`, fused with decode) on whatever's left.
 
 **Execution operators only run once rows are actually in memory.** `CombinedQueryExecutor` is the one that decodes every surviving file and concatenates them; `HashJoinOperator` folds a join chain together one step at a time (feeding each step's combined output back in as the next step's left side); `AggregateOperator`/`SortLimitOperator` run on whatever combined result needs grouping or ordering. A plain filtered scan with nothing to combine skips all of this and streams straight from `decode/` to the caller, one file at a time, never materializing the whole result.
 

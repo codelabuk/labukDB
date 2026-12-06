@@ -406,7 +406,7 @@ public final class HashJoinOperator {
      * {@code ON a.x = b.y AND a.amt > b.threshold} already implies. A
      * {@code NULL} on either side of any residual comparison never
      * satisfies it, standard SQL comparison-with-NULL semantics (same rule
-     * {@code PredicateFilterOperator}/{@code decode.GroupPredicateEvaluator}
+     * {@code PredicateFilterOperator}/{@code decode.PredicateMatcher}
      * already apply).
      */
     private boolean residualsSatisfied(List<ResidualCondition> residuals, VectorSchemaRoot left, int leftRow,

@@ -95,8 +95,9 @@ import java.nio.charset.StandardCharsets;
  * Every other field is written {@code optional} (nullable), regardless of the
  * Arrow field's own nullability, so a null value can always be represented
  * by simply not appending that field to the row's {@link Group} — the
- * same convention {@code RowAppender} already reads back correctly via
- * {@code getFieldRepetitionCount(column) == 0}.
+ * same convention the read side already decodes correctly (a definition
+ * level below the column's maximum for primitive columns, {@code
+ * getFieldRepetitionCount(column) == 0} for nested columns).
  */
 public final class ArrowToParquetWriter {
 

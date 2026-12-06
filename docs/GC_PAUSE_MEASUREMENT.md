@@ -233,3 +233,118 @@ meaningfully change G1 pause *duration* at the scale this harness
 exercises. The ZGC-deployment change (`docs/USAGE.md`) remains the
 actually-effective lever for pause time specifically; #40 was pursued for
 its own, different, legitimate reason.
+
+## Follow-up: vectorized/de-boxed Parquet decode (status-table #39)
+
+This item closes the gap this doc's own "What this measures, and what it
+doesn't" section named explicitly: decode-path allocation was never
+measured, only flagged as "genuinely open." `ParquetToArrowReader`'s
+primitive columns now decode straight from parquet-mr's `ColumnReader`
+API into Arrow vectors (`DecodedPrimitiveColumn`), never materializing a
+`Group` or boxing into `Object` for the columns a predicate never
+references. Nested (LIST/MAP/STRUCT) columns are unchanged — still
+`Group`-based, via `NestedTypeDecoder` — run in lockstep with the new
+primitive readers over the same row group (you chose the broader scope:
+vectorize primitive columns even in tables that also have nested ones,
+not just all-primitive tables).
+
+### A real perf bug this measurement caught
+
+The first implementation re-created a small `Function<String,Object>`
+closure (the predicate's value-lookup callback) on **every row** instead
+of once per row group — easy to miss by inspection, since the object
+itself is tiny and the logic is correct either way. The first full 3-run
+G1 measurement below surfaced it loudly: iteration throughput dropped
+2.4-5.7x versus the pre-#39 baseline (710/679/294 vs. baseline's
+1695/1716/1584 iterations in 60s), with G1 pause *count* actually lower
+(18-31 vs. 72-78) but pause *size* roughly doubled (max 40-46ms vs.
+16-28ms) — consistent with this doc's own "pause duration is governed by
+live-set size, not garbage volume" finding, just inverted: a slower
+garbage-creation rate meant fewer pauses were needed, but whatever
+caused each one to fire found more live data to copy. Isolated
+microbenchmarks (single-call timing, no sustained GC pressure) didn't
+show this at all — best-case latency was already *better* than the old
+path (28.69ms vs. 46.01ms for the full mixed-schema case) — it only
+showed up under sustained allocation pressure at this harness's scale,
+which is exactly why this measurement step exists rather than trusting a
+single timed call. Hoisting the closure out of the per-row loop (built
+once per row group, same as every other per-row-group structure) fixed
+it; see the corrected numbers below. This is called out explicitly
+rather than silently fixed-and-forgotten, per this project's own standard
+for reporting what measurement actually found.
+
+### Method
+
+New harness, same convention as `GcPauseStressHarness`:
+`labukdb-core/src/test/java/com/labuk/labukdb/core/decode/ParquetDecodeStressHarness.java`.
+Writes one 20,000-row fixture once (3 primitive columns — `id` BIGINT,
+`score` nullable INT32, `label` UTF8 — plus one `embedding LIST<FLOAT>`
+column, matching #39's chosen mixed-schema scope), then loops
+`new ParquetToArrowReader().read(file, allocator, null, predicate, Map.of())`
+against it for a wall-clock duration, with a residual predicate
+(`score >= 0`) applied on every call so `DecodedPrimitiveColumn
+.predicateValue()`'s boxing is exercised too, not just the null-free
+write path.
+
+**Before/after via `git stash`** (main-source changes only; the new
+harness itself only calls `ParquetToArrowReader`'s unchanged public
+`read(...)` signature, so the identical harness file runs against both
+the pre-#39 and post-#39 decode path with no edits). Same G1 flags as
+#40's re-measurement: `-Xms1g -Xmx1g -XX:MaxDirectMemorySize=4g
+-XX:+UseG1GC`, three 60-second runs each.
+
+### Results (corrected, after the closure-hoist fix)
+
+| State | Run | Iterations/60s | Pause count | Max pause (ms) | Total pause (ms) | % of wall-clock |
+|---|---|---|---|---|---|---|
+| Before (pre-#39) | 1 | 1695 | 76 | 28.424 | 181.452 | 0.3024% |
+| Before (pre-#39) | 2 | 1716 | 78 | 16.392 | 174.400 | 0.2907% |
+| Before (pre-#39) | 3 | 1584 | 72 | 23.286 | 170.172 | 0.2836% |
+| After (#39) | 1 | 1658 | 61 | 31.455 | 190.937 | 0.3182% |
+| After (#39) | 2 | 1566 | 57 | 28.193 | 170.529 | 0.2842% |
+| After (#39) | 3 | 1661 | 60 | 25.633 | 168.581 | 0.2810% |
+
+### Interpretation — no material G1 pause-time change, same conclusion as #40, for the same reason
+
+Once the closure-allocation bug above was fixed, total pause time as a
+fraction of wall-clock lands in the same ~0.28-0.32% band before and
+after, and iteration throughput is statistically indistinguishable
+(1658/1566/1661 vs. 1695/1716/1584) — consistent with G1 pause duration
+being governed by live-set/region-scan cost rather than how much garbage
+gets created getting there, same as #40's finding. Pause *count* is
+slightly lower after (57-61 vs. 72-78), matching the intent of the
+change (less garbage created per row on the primitive-column path), but
+that alone doesn't move G1's pause *duration* at this scale.
+
+**Isolated, non-sustained evidence that the change is real and positive
+independent of G1 pause time** (single-call best-of-50 timing, default
+heap, no sustained GC pressure — isolates CPU/allocation cost per call
+from GC scheduling noise):
+
+| Case | Before (ms) | After (ms) |
+|---|---|---|
+| Full mixed-schema read + predicate | 46.01 | 28.69 |
+| Primitive columns only + predicate | 27.34 | 16.17 |
+| Primitive columns only, no predicate | 17.98 | 16.10 |
+| Nested (`embedding`) column only | 17.50 | 19.69 |
+
+A dedicated primitive-only fixture (no nested column at all) under the
+same sustained 1g-heap/G1 stress-harness protocol confirms the same
+direction at sustained scale too: 976 vs. 847 iterations in 20s — the
+scope you chose (also vectorizing primitive columns in mixed-schema
+tables) carries a small, structural cost specific to that scope: running
+two independent per-row-group decode structures in lockstep (the
+primitive `ColumnReader`s and the nested `Group`-based `RecordReader`)
+over the same row group has a larger combined footprint than the old
+code's single combined `RecordReader`, which is part of why the
+mixed-schema case's pause count/size didn't drop as cleanly as a
+primitive-only table's would. This is a real, named trade-off of the
+broader scope choice, not a hidden cost.
+
+**Bottom line:** real per-call latency and allocation-pressure
+improvement, confirmed empirically rather than assumed, with one actual
+performance bug caught and fixed along the way by this same measurement
+process. No material G1 pause-*duration* change, which is the expected,
+already-established result for this class of change (see #40 above) —
+ZGC (#38, `docs/USAGE.md`) remains the correct lever for pause time
+specifically.

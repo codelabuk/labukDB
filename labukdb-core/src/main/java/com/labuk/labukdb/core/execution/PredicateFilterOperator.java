@@ -19,8 +19,9 @@ import java.util.List;
  * derived table's outer query: by the time it runs, the inner query is
  * already fully materialized in memory, no files left to decode against.
  * Every other {@code WHERE} in this engine instead reaches {@code
- * decode.GroupPredicateEvaluator}, applied during decode against a real
- * Parquet {@code Group}. This reuses the exact same {@link
+ * decode.PredicateMatcher}, applied during decode against real decoded
+ * values (a {@code Group} for nested columns, a {@code
+ * DecodedPrimitiveColumn} for primitive ones). This reuses the exact same {@link
  * PredicateEvaluation} type-coercion logic that class already uses, just
  * reading each value from an Arrow vector instead -- same NULL handling
  * too: a {@code NULL} actual value never satisfies any comparison (SQL
@@ -96,8 +97,8 @@ public final class PredicateFilterOperator {
     }
 
     /**
-     * Same plain-Java-type convention {@code decode.GroupPredicateEvaluator
-     * .readValue} already establishes (Long/Double/Boolean/String/Instant),
+     * Same plain-Java-type convention {@code decode.DecodedPrimitiveColumn
+     * .predicateValue()} already establishes (Long/Double/Boolean/String/Instant),
      * so the exact same {@link PredicateEvaluation} coercion works
      * regardless of whether a row came from a Parquet {@code Group} or an
      * Arrow vector here. Arrow's own wrapper types need converting first --
