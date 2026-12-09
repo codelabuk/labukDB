@@ -1,6 +1,7 @@
 package com.labuk.labukdb.core.logical;
 
 import com.labuk.labukdb.core.format.DeltaTableFormat;
+import com.labuk.labukdb.core.planner.RowCountEstimator;
 import com.labuk.labukdb.core.query.SqlQuery;
 import com.labuk.labukdb.core.query.SqlQueryTranslator;
 import com.labuk.labukdb.core.storage.TableLocation;
@@ -115,6 +116,68 @@ class LogicalPlanExecutorTest {
         assertEquals(3, resolved.limit().limit());
         assertNull(resolved.aggregate());
         assertNull(resolved.sort());
+    }
+
+    /** #41: status-quo fixture has no {@code stats} field at all on either file. */
+    @Test
+    void resolve_noFileStats_estimatedRowCountIsUnknown(@TempDir Path tableRoot) throws Exception {
+        writeFixtureCommit(tableRoot);
+        SqlQuery query = SqlQueryTranslator.translate("SELECT amount FROM logs");
+        LogicalPlan plan = RuleBasedOptimizer.DEFAULT.optimize(LogicalPlanBuilder.build(query));
+
+        ResolvedScan resolved = new LogicalPlanExecutor().resolve(plan, new DeltaTableFormat(tableRoot),
+                TableLocation.forLocal(tableRoot), null, null);
+
+        assertEquals(RowCountEstimator.UNKNOWN, resolved.estimatedRowCount(),
+                "neither file has a stats blob -- must not silently report 0 rows");
+    }
+
+    private void writeFixtureCommitWithStats(Path tableRoot) throws Exception {
+        Path logDir = tableRoot.resolve("_delta_log");
+        Files.createDirectories(logDir);
+
+        String schemaString = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"amount\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}";
+
+        String commit = String.join("\n",
+                "{\"commitInfo\":{\"timestamp\":1732000000000,\"operation\":\"CREATE TABLE\"}}",
+                "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}",
+                "{\"metaData\":{\"id\":\"logical-plan-executor-test-stats\",\"format\":{\"provider\":\"parquet\",\"options\":{}},"
+                        + "\"schemaString\":\"" + schemaString.replace("\"", "\\\"") + "\","
+                        + "\"partitionColumns\":[\"level\"],\"configuration\":{},\"createdTime\":1732000000000}}",
+                "{\"add\":{\"path\":\"level=ERROR/part-0.snappy.parquet\",\"partitionValues\":{\"level\":\"ERROR\"},"
+                        + "\"size\":12345,\"modificationTime\":1732000000500,\"dataChange\":true,"
+                        + "\"stats\":\"{\\\"numRecords\\\":30}\"}}",
+                "{\"add\":{\"path\":\"level=INFO/part-0.snappy.parquet\",\"partitionValues\":{\"level\":\"INFO\"},"
+                        + "\"size\":67890,\"modificationTime\":1732000000500,\"dataChange\":true,"
+                        + "\"stats\":\"{\\\"numRecords\\\":70}\"}}"
+        );
+        Files.writeString(logDir.resolve("00000000000000000000.json"), commit + "\n");
+    }
+
+    @Test
+    void resolve_withFileStats_estimatedRowCountSumsNumRecords(@TempDir Path tableRoot) throws Exception {
+        writeFixtureCommitWithStats(tableRoot);
+        SqlQuery query = SqlQueryTranslator.translate("SELECT amount FROM logs");
+        LogicalPlan plan = RuleBasedOptimizer.DEFAULT.optimize(LogicalPlanBuilder.build(query));
+
+        ResolvedScan resolved = new LogicalPlanExecutor().resolve(plan, new DeltaTableFormat(tableRoot),
+                TableLocation.forLocal(tableRoot), null, null);
+
+        assertEquals(100, resolved.estimatedRowCount(), "30 (ERROR) + 70 (INFO)");
+    }
+
+    @Test
+    void resolve_withFileStatsAndPartitionPredicate_estimatedRowCountReflectsOnlySurvivingFile(
+            @TempDir Path tableRoot) throws Exception {
+        writeFixtureCommitWithStats(tableRoot);
+        SqlQuery query = SqlQueryTranslator.translate("SELECT amount FROM logs WHERE level = 'ERROR'");
+        LogicalPlan plan = RuleBasedOptimizer.DEFAULT.optimize(LogicalPlanBuilder.build(query));
+
+        ResolvedScan resolved = new LogicalPlanExecutor().resolve(plan, new DeltaTableFormat(tableRoot),
+                TableLocation.forLocal(tableRoot), null, null);
+
+        assertEquals(30, resolved.estimatedRowCount(), "only the ERROR file survives partition pruning");
     }
 
     @Test

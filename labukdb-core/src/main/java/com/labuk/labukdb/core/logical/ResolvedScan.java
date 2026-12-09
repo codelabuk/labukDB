@@ -1,6 +1,7 @@
 package com.labuk.labukdb.core.logical;
 
 import com.labuk.labukdb.core.execution.FileScan;
+import com.labuk.labukdb.core.planner.RowCountEstimator;
 
 import java.util.List;
 
@@ -13,15 +14,19 @@ import java.util.List;
  *
  * {@code totalBytes} sums every surviving file's on-disk size (from
  * {@code DataFileRef.getSizeBytes()}, available for both Delta and
- * Iceberg) — the one cheap, format-agnostic signal available for a
- * join's cost-based build/probe side selection (no uniform row-count
- * signal exists yet — see {@code core.cli.QueryCommand}'s own javadoc
- * for why this is a byte-size heuristic, not real cost-based
- * optimization). Meaningless outside that one use.
+ * Iceberg) — the fallback signal for a join's build/probe side selection
+ * when real row counts aren't available.
+ *
+ * {@code estimatedRowCount} is status-table item #41's real cardinality
+ * signal — the sum of every surviving file's {@code numRecords} stat, via
+ * {@link RowCountEstimator}, or {@link RowCountEstimator#UNKNOWN} ({@code
+ * -1}) if any surviving file is missing it. {@link JoinCostModel} is the
+ * one consumer; meaningless outside that use.
  */
 public record ResolvedScan(List<FileScan> files, List<String> columns,
                             Aggregate aggregate, Sort sort, Limit limit,
-                            long snapshotVersion, int totalFilesInSnapshot, int filesSkipped, long totalBytes) {
+                            long snapshotVersion, int totalFilesInSnapshot, int filesSkipped,
+                            long totalBytes, long estimatedRowCount) {
 
     /**
      * True when {@code CombinedQueryExecutor} is genuinely required —

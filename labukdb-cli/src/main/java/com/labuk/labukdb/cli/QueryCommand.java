@@ -28,6 +28,7 @@ import com.labuk.labukdb.core.log.action.AddFile;
 import com.labuk.labukdb.core.logical.LogicalPlan;
 import com.labuk.labukdb.core.logical.LogicalPlanBuilder;
 import com.labuk.labukdb.core.logical.LogicalPlanExecutor;
+import com.labuk.labukdb.core.logical.JoinCostModel;
 import com.labuk.labukdb.core.logical.JoinExecution;
 import com.labuk.labukdb.core.logical.ResolvedScan;
 import com.labuk.labukdb.core.logical.RuleBasedOptimizer;
@@ -514,17 +515,18 @@ final class QueryCommand {
      * time, left to right, feeding each step's combined output back in
      * as the next step's "accumulated" side.
      *
-     * <b>Cost-based build/probe side, {@code INNER} steps only:</b> compares
-     * the running accumulated side's total file bytes (summed across every
-     * table joined so far) against the new table's own total bytes (both
-     * from {@link ResolvedScan#totalBytes()}) and builds {@code
-     * HashJoinOperator}'s hash table from whichever is smaller — a byte-size
-     * heuristic, not real cardinality-based costing (no uniform row-count
-     * signal exists across both formats yet), and applied greedily per step,
-     * not as join-order reordering. {@code LEFT}/{@code RIGHT}/{@code FULL}
-     * steps keep the fixed non-preserved-side-builds convention — see
-     * {@code HashJoinOperator}'s own javadoc for why that stays decoupled
-     * from this heuristic.
+     * <b>Cost-based build/probe side, {@code INNER} steps only:</b> {@link
+     * JoinCostModel#leftIsCheaperToBuild} compares the running accumulated
+     * side against the new table and builds {@code HashJoinOperator}'s hash
+     * table from whichever is cheaper — real row-count estimates ({@link
+     * ResolvedScan#estimatedRowCount()}, status-table item #41) when both
+     * sides have one, falling back to the previous byte-size heuristic
+     * ({@link ResolvedScan#totalBytes()}) otherwise. Applied greedily per
+     * step, not as join-order reordering — that's status-table item #54,
+     * deliberately separate. {@code LEFT}/{@code RIGHT}/{@code FULL} steps
+     * keep the fixed non-preserved-side-builds convention — see {@code
+     * HashJoinOperator}'s own javadoc for why that stays decoupled from this
+     * costing.
      *
      * <b>Empty-table short-circuit, and its one known narrow gap:</b> any
      * table with zero surviving files prints "0 row(s)" unconditionally,
@@ -611,6 +613,7 @@ final class QueryCommand {
         try {
             String currentAlias = query.baseAlias();
             long accumulatedBytes = execution.base().totalBytes();
+            long accumulatedRows = execution.base().estimatedRowCount();
 
             for (int i = 0; i < execution.steps().size(); i++) {
                 JoinExecution.Step step = execution.steps().get(i);
@@ -619,7 +622,9 @@ final class QueryCommand {
                 try (VectorSchemaRoot newTableRoot = new CombinedQueryExecutor().execute(step.table().files(),
                         step.table().columns(), List.of(), List.of(), List.of(), -1, allocator)) {
 
-                    boolean buildFromLeft = step.type() == JoinType.INNER && accumulatedBytes <= step.table().totalBytes();
+                    boolean buildFromLeft = step.type() == JoinType.INNER
+                            && JoinCostModel.leftIsCheaperToBuild(accumulatedBytes, accumulatedRows,
+                                    step.table().totalBytes(), step.table().estimatedRowCount());
 
                     VectorSchemaRoot joined = new HashJoinOperator().join(step.type(),
                             current, step.leftKeys(), currentAlias,
@@ -629,6 +634,7 @@ final class QueryCommand {
                     current = joined;
                     currentAlias = null; // every later step's accumulated side is already alias-qualified
                     accumulatedBytes += step.table().totalBytes();
+                    accumulatedRows = JoinCostModel.accumulateRowCount(accumulatedRows, step.table().estimatedRowCount());
                 }
             }
 
@@ -823,6 +829,7 @@ final class QueryCommand {
         try {
             String currentAlias = query.baseAlias();
             long accumulatedBytes = execution.base().totalBytes();
+            long accumulatedRows = execution.base().estimatedRowCount();
 
             for (int i = 0; i < execution.steps().size(); i++) {
                 JoinExecution.Step step = execution.steps().get(i);
@@ -831,7 +838,9 @@ final class QueryCommand {
                 try (VectorSchemaRoot newTableRoot = new CombinedQueryExecutor().execute(step.table().files(),
                         step.table().columns(), List.of(), List.of(), List.of(), -1, allocator)) {
 
-                    boolean buildFromLeft = step.type() == JoinType.INNER && accumulatedBytes <= step.table().totalBytes();
+                    boolean buildFromLeft = step.type() == JoinType.INNER
+                            && JoinCostModel.leftIsCheaperToBuild(accumulatedBytes, accumulatedRows,
+                                    step.table().totalBytes(), step.table().estimatedRowCount());
 
                     VectorSchemaRoot joined = new HashJoinOperator().join(step.type(),
                             current, step.leftKeys(), currentAlias,
@@ -841,6 +850,7 @@ final class QueryCommand {
                     current = joined;
                     currentAlias = null;
                     accumulatedBytes += step.table().totalBytes();
+                    accumulatedRows = JoinCostModel.accumulateRowCount(accumulatedRows, step.table().estimatedRowCount());
                 }
             }
 

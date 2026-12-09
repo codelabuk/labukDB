@@ -8,6 +8,7 @@ import com.labuk.labukdb.core.planner.NormalizedScanPlan;
 import com.labuk.labukdb.core.planner.PartitionValueSubstituter;
 import com.labuk.labukdb.core.planner.Predicate;
 import com.labuk.labukdb.core.planner.QueryPlanner;
+import com.labuk.labukdb.core.planner.RowCountEstimator;
 import com.labuk.labukdb.core.storage.TableLocation;
 
 import java.time.Instant;
@@ -47,7 +48,8 @@ public final class LogicalPlanExecutor {
 
         ResolvedScan side = resolveSide(scan, format, dataFileRoot, version, asOf);
         return new ResolvedScan(side.files(), side.columns(), aggregate, sort, limit,
-                side.snapshotVersion(), side.totalFilesInSnapshot(), side.filesSkipped(), side.totalBytes());
+                side.snapshotVersion(), side.totalFilesInSnapshot(), side.filesSkipped(),
+                side.totalBytes(), side.estimatedRowCount());
     }
 
     /**
@@ -146,9 +148,11 @@ public final class LogicalPlanExecutor {
             files.add(new FileScan(dataFile, perFileResidual, file.getPartitionValues()));
             totalBytes += file.getSizeBytes();
         }
+        long estimatedRowCount = RowCountEstimator.estimate(scanPlan.getFilesToScan());
 
         return new ResolvedScan(files, scan.requestedColumns(), null, null, null,
-                snapshot.getVersion(), scanPlan.getTotalFilesInSnapshot(), scanPlan.getFilesSkipped(), totalBytes);
+                snapshot.getVersion(), scanPlan.getTotalFilesInSnapshot(), scanPlan.getFilesSkipped(),
+                totalBytes, estimatedRowCount);
     }
 
     private TableScan findScan(LogicalPlan plan) {

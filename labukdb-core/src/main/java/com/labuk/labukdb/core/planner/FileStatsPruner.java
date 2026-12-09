@@ -55,10 +55,13 @@ public final class FileStatsPruner {
     /**
      * Shared core both {@link #mightMatch(Predicate, AddFile)} and {@link
      * #pruneNormalized} delegate to — a nullable Delta-shaped stats JSON
-     * string either way ({@code DataFileRef.getStats()} is {@code null}
-     * for Iceberg files today, since Iceberg's own column stats aren't in
-     * this shape; that just means "fail open," same as a Delta file with
-     * no stats, not a correctness issue).
+     * string either way. {@code DataFileRef.getStats()} is translated into
+     * this same shape for Iceberg too (see {@code IcebergFileStats}), but
+     * can still be {@code null} or missing a given column's bounds for
+     * either format (an older file, a writer that skipped stats, or a
+     * column type this project doesn't collect stats for yet) — that just
+     * means "fail open," same as a Delta file with no stats, not a
+     * correctness issue.
      */
     static boolean mightMatch(Predicate predicate, String statsJson) {
         if (statsJson == null) {
