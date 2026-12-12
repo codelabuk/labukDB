@@ -35,7 +35,7 @@ class PushFilterIntoScanTest {
                 new Sort(
                         new Aggregate(
                                 new Filter(new TableScan("logs", null, null), condition),
-                                List.of("level"), List.of()),
+                                List.of("level"), List.of(), List.of(), List.of()),
                         List.of()),
                 3);
 

@@ -39,7 +39,8 @@ class PushProjectIntoScanTest {
     void withAggregate_ignoresSelectColumnsUsesGroupByAndAggregateInputOnly() {
         LogicalPlan plan = new Project(
                 new Aggregate(new TableScan("logs", null, null),
-                        List.of("level"), List.of(new AggregateSpec("amount", AggregateFunction.COUNT, "cnt"))),
+                        List.of("level"), List.of(new AggregateSpec("amount", AggregateFunction.COUNT, "cnt")),
+                        List.of(), List.of()),
                 List.of(), List.of()); // SqlQueryTranslator leaves columns() empty once aggregating
 
         LogicalPlan result = new PushProjectIntoScan().apply(plan);
@@ -98,7 +99,8 @@ class PushProjectIntoScanTest {
         LogicalPlan join = new Join(new TableScan("orders", null, null), new TableScan("customers", null, null),
                 List.of(new JoinKey("customer_id", "id")), JoinType.INNER);
         LogicalPlan plan = new Project(
-                new Aggregate(join, List.of("a.region"), List.of(new AggregateSpec("b.amount", AggregateFunction.SUM, "total"))),
+                new Aggregate(join, List.of("a.region"), List.of(new AggregateSpec("b.amount", AggregateFunction.SUM, "total")),
+                        List.of(), List.of()),
                 List.of(), List.of()); // SqlQueryTranslator leaves columns() empty once aggregating, join or not
 
         LogicalPlan result = new PushProjectIntoScan().apply(plan);

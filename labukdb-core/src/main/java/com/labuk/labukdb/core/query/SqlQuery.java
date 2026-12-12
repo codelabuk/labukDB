@@ -2,6 +2,7 @@ package com.labuk.labukdb.core.query;
 
 import com.labuk.labukdb.core.execution.AggregateSpec;
 import com.labuk.labukdb.core.execution.ComputedColumnSpec;
+import com.labuk.labukdb.core.execution.GroupingSpec;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.SortKey;
 import com.labuk.labukdb.core.execution.WindowFunctionSpec;
@@ -105,12 +106,34 @@ import java.util.List;
  *              list here for a UNION branch or a derived table's inner or
  *              outer query, mirroring {@code computedColumns}'s identical
  *              execution-time boundary.
+ * @param groupingSets {@code GROUPING SETS}/{@code CUBE}/{@code ROLLUP}
+ *              (SQL engine increment): empty for an ordinary {@code GROUP
+ *              BY} (the historical, still-default shape -- {@code
+ *              groupByColumns} keeps meaning exactly what it always did).
+ *              Non-empty means multiple grouping sets were named, each
+ *              entry a subset of {@code groupByColumns} (which becomes the
+ *              deduplicated union of every entry here instead of a single
+ *              flat list) -- see {@code core.logical.Aggregate}'s own
+ *              javadoc for the execution side. Supported for a plain
+ *              single-table query and for a {@code JOIN}; rejected at
+ *              translation time for a derived table's outer query, a
+ *              {@code UNION} branch, or a scalar subquery's inner query,
+ *              the same "narrower execution scope than parsing, named not
+ *              silent" boundary {@code computedColumns}/{@code
+ *              windowFunctions} already use above.
+ * @param groupingFunctions {@code GROUPING(col)}/{@code GROUPING_ID(col,
+ *              ...)} SELECT items -- see {@code execution.GroupingSpec}'s
+ *              own javadoc. Always empty when {@code groupingSets} is
+ *              empty (translation time rejects one without the other,
+ *              same as {@code computedColumns} without {@code
+ *              groupByColumns}).
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
                         List<SortKey> orderBy, long limit, List<JoinStep> joins,
                         List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom,
-                        List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions) {
+                        List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
+                        List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions) {
 
     /**
      * One step of a left-deep join chain: joins the table/alias

@@ -114,7 +114,8 @@ public final class PushProjectIntoScan implements OptimizerRule {
             return new Filter(pushInto(filter.input(), columns), filter.condition());
         }
         if (plan instanceof Aggregate aggregate) {
-            return new Aggregate(pushInto(aggregate.input(), columns), aggregate.groupByColumns(), aggregate.aggregates());
+            return new Aggregate(pushInto(aggregate.input(), columns), aggregate.groupByColumns(), aggregate.aggregates(),
+                    aggregate.groupingSets(), aggregate.groupingFunctions());
         }
         if (plan instanceof Sort sort) {
             return new Sort(pushInto(sort.input(), columns), sort.sortKeys());

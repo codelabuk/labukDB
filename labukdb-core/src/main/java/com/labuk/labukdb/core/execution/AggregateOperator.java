@@ -17,6 +17,7 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.VectorSchemaRootAppender;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -106,6 +107,136 @@ public final class AggregateOperator {
         }
 
         return buildResult(groups, groupByColumns, aggregates, inputBatches.get(0).getSchema(), allocator);
+    }
+
+    /**
+     * {@code GROUPING SETS}/{@code CUBE}/{@code ROLLUP} (SQL engine
+     * increment): runs the ordinary, completely unchanged {@link
+     * #aggregate} once per entry of {@code groupingSets} -- each entry is
+     * its own flat {@code GROUP BY}, so every one of the four existing
+     * fast/boxed paths above applies exactly as it already does for a
+     * plain query -- then widens every sub-result to the full {@code
+     * allGroupByColumns} shape (padding any column that particular set
+     * omitted with {@code NULL}, exactly how real {@code CUBE}/{@code
+     * ROLLUP} "super-aggregate" rows are supposed to read), fills in any
+     * {@code groupingFunctions} column as a constant for that whole
+     * sub-result (see {@link GroupingSpec}'s own javadoc for why a
+     * constant, not a per-row computation, is correct here), and
+     * concatenates every widened sub-result together via {@link
+     * VectorSchemaRootAppender} -- the same concatenation primitive a
+     * {@code UNION ALL} of N independent queries already uses in {@code
+     * QueryCommand}, applied here to N grouping-set passes over the same
+     * input instead.
+     *
+     * An empty entry in {@code groupingSets} (the grand-total row, from an
+     * explicit {@code ()} or the empty end of a {@code CUBE}/{@code
+     * ROLLUP} expansion) is just {@link #aggregate} called with an empty
+     * {@code groupByColumns} list -- every row already falls into that
+     * one implicit group, the same as a plain whole-table aggregate with
+     * no {@code GROUP BY} at all; this inherits that path's existing
+     * behavior for zero matching rows unchanged (not a new edge case this
+     * method introduces).
+     */
+    public VectorSchemaRoot aggregateWithGroupingSets(
+            List<VectorSchemaRoot> inputBatches,
+            List<String> allGroupByColumns,
+            List<List<String>> groupingSets,
+            List<AggregateSpec> aggregates,
+            List<GroupingSpec> groupingFunctions,
+            BufferAllocator allocator) {
+
+        Schema inputSchema = inputBatches.get(0).getSchema();
+        List<Field> outputFields = new ArrayList<>();
+        for (String column : allGroupByColumns) {
+            outputFields.add(inputSchema.findField(column));
+        }
+        for (AggregateSpec spec : aggregates) {
+            outputFields.add(outputFieldFor(spec, inputSchema));
+        }
+        for (GroupingSpec spec : groupingFunctions) {
+            outputFields.add(new Field(spec.outputName(), FieldType.nullable(new ArrowType.Int(32, true)), null));
+        }
+        Schema outputSchema = new Schema(outputFields);
+
+        VectorSchemaRoot combined = VectorSchemaRoot.create(outputSchema, allocator);
+        combined.allocateNew();
+        try {
+            for (List<String> groupingSet : groupingSets) {
+                try (VectorSchemaRoot subResult = aggregate(inputBatches, groupingSet, aggregates, allocator);
+                     VectorSchemaRoot widened = widenToFullSchema(subResult, groupingSet, allGroupByColumns,
+                             aggregates, groupingFunctions, outputSchema, allocator)) {
+                    VectorSchemaRootAppender.append(combined, widened);
+                }
+            }
+            return combined;
+        } catch (RuntimeException e) {
+            combined.close();
+            throw e;
+        }
+    }
+
+    /**
+     * One grouping set's own narrow {@code (groupingSet ++ aggregates)}
+     * result, re-shaped into the query's full {@code (allGroupByColumns ++
+     * aggregates ++ groupingFunctions)} output shape: a column this set
+     * doesn't group by reads as {@code NULL} in every row (the
+     * "super-aggregate" {@code NULL} {@code CUBE}/{@code ROLLUP} rows are
+     * defined to produce), and each {@code groupingFunctions} column is
+     * the same constant bitmask for every row, since membership in {@code
+     * groupingSet} doesn't vary row to row within one sub-result.
+     */
+    private VectorSchemaRoot widenToFullSchema(
+            VectorSchemaRoot subResult, List<String> groupingSet, List<String> allGroupByColumns,
+            List<AggregateSpec> aggregates, List<GroupingSpec> groupingFunctions,
+            Schema outputSchema, BufferAllocator allocator) {
+
+        VectorSchemaRoot widened = VectorSchemaRoot.create(outputSchema, allocator);
+        widened.allocateNew();
+        int rowCount = subResult.getRowCount();
+
+        int col = 0;
+        for (String column : allGroupByColumns) {
+            FieldVector dest = widened.getVector(col++);
+            int sourceIndex = groupingSet.indexOf(column);
+            if (sourceIndex < 0) {
+                for (int row = 0; row < rowCount; row++) {
+                    dest.setNull(row);
+                }
+            } else {
+                FieldVector src = subResult.getVector(sourceIndex);
+                for (int row = 0; row < rowCount; row++) {
+                    if (src.isNull(row)) {
+                        dest.setNull(row);
+                    } else {
+                        dest.copyFromSafe(row, row, src);
+                    }
+                }
+            }
+        }
+        int aggregateStartInSubResult = groupingSet.size();
+        for (int i = 0; i < aggregates.size(); i++) {
+            FieldVector dest = widened.getVector(col++);
+            FieldVector src = subResult.getVector(aggregateStartInSubResult + i);
+            for (int row = 0; row < rowCount; row++) {
+                if (src.isNull(row)) {
+                    dest.setNull(row);
+                } else {
+                    dest.copyFromSafe(row, row, src);
+                }
+            }
+        }
+        for (GroupingSpec spec : groupingFunctions) {
+            int bitmask = 0;
+            for (String column : spec.columns()) {
+                bitmask = (bitmask << 1) | (groupingSet.contains(column) ? 0 : 1);
+            }
+            IntVector dest = (IntVector) widened.getVector(col++);
+            for (int row = 0; row < rowCount; row++) {
+                dest.setSafe(row, bitmask);
+            }
+        }
+        widened.setRowCount(rowCount);
+        return widened;
     }
 
     /**

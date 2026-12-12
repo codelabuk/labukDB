@@ -30,7 +30,8 @@ public final class PushFilterIntoScan implements OptimizerRule {
             return new Filter(rewrittenInput, filter.condition());
         }
         if (plan instanceof Aggregate aggregate) {
-            return new Aggregate(apply(aggregate.input()), aggregate.groupByColumns(), aggregate.aggregates());
+            return new Aggregate(apply(aggregate.input()), aggregate.groupByColumns(), aggregate.aggregates(),
+                    aggregate.groupingSets(), aggregate.groupingFunctions());
         }
         if (plan instanceof Sort sort) {
             return new Sort(apply(sort.input()), sort.sortKeys());

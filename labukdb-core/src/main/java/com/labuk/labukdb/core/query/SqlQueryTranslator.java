@@ -5,6 +5,7 @@ import com.labuk.labukdb.core.execution.AggregateSpec;
 import com.labuk.labukdb.core.execution.ArithmeticOp;
 import com.labuk.labukdb.core.execution.ComputedColumnSpec;
 import com.labuk.labukdb.core.execution.ComputedExpr;
+import com.labuk.labukdb.core.execution.GroupingSpec;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.SortKey;
 import com.labuk.labukdb.core.execution.WindowFunction;
@@ -43,6 +44,7 @@ import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.select.AllColumns;
 import net.sf.jsqlparser.statement.select.FromItem;
+import net.sf.jsqlparser.statement.select.GroupByElement;
 import net.sf.jsqlparser.statement.select.Join;
 import net.sf.jsqlparser.statement.select.OrderByElement;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
@@ -329,7 +331,7 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
                 shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
-                shape.computedColumns(), shape.windowFunctions());
+                shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions());
     }
 
     /**
@@ -382,18 +384,23 @@ public final class SqlQueryTranslator {
         SqlQuery innerQuery = translateStatement(innerPlainSelect);
 
         FlatQueryShape shape = buildFlatShape(outer);
+        if (!shape.groupingSets().isEmpty()) {
+            throw new IllegalArgumentException("GROUPING SETS/CUBE/ROLLUP on a derived table's outer query "
+                    + "is not supported yet: " + outer);
+        }
         List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
                 ? shape.columns() : List.of();
 
         return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
                 shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(),
-                innerQuery, shape.computedColumns(), shape.windowFunctions());
+                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of());
     }
 
-    /** The columns/predicate/groupBy/aggregates/orderBy/limit/computedColumns/windowFunctions shape shared by the plain non-join path and a derived table's outer query -- see {@link #translateDerivedTable}'s own javadoc for why these can't be qualified/joined. */
+    /** The columns/predicate/groupBy/aggregates/orderBy/limit/computedColumns/windowFunctions/groupingSets/groupingFunctions shape shared by the plain non-join path and a derived table's outer query -- see {@link #translateDerivedTable}'s own javadoc for why these can't be qualified/joined. */
     private record FlatQueryShape(List<String> columns, Predicate predicate, List<String> groupByColumns,
                                    List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit,
-                                   List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions) {
+                                   List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
+                                   List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions) {
     }
 
     private static FlatQueryShape buildFlatShape(PlainSelect plainSelect) {
@@ -401,6 +408,7 @@ public final class SqlQueryTranslator {
         List<AggregateSpec> aggregates = new ArrayList<>();
         List<ComputedColumnSpec> computedColumns = new ArrayList<>();
         List<WindowFunctionSpec> windowFunctions = new ArrayList<>();
+        List<GroupingSpec> groupingFunctions = new ArrayList<>();
         for (SelectItem<?> item : plainSelect.getSelectItems()) {
             Expression expr = item.getExpression();
             if (expr instanceof Column column) {
@@ -408,7 +416,12 @@ public final class SqlQueryTranslator {
             } else if (expr instanceof AnalyticExpression analytic) {
                 windowFunctions.add(toWindowFunctionSpec(analytic, item));
             } else if (expr instanceof Function function) {
-                aggregates.add(toAggregateSpec(function, item));
+                GroupingSpec groupingSpec = toGroupingSpec(function, item, null);
+                if (groupingSpec != null) {
+                    groupingFunctions.add(groupingSpec);
+                } else {
+                    aggregates.add(toAggregateSpec(function, item));
+                }
             } else if (isArithmeticExpression(expr)) {
                 computedColumns.add(toComputedColumnSpec(expr, item, null));
             } else {
@@ -427,8 +440,13 @@ public final class SqlQueryTranslator {
 
         Predicate predicate = plainSelect.getWhere() == null ? null : toPredicate(plainSelect.getWhere());
 
+        List<List<String>> groupingSets = extractGroupingSets(plainSelect.getGroupBy(), null);
         List<String> groupByColumns = new ArrayList<>();
-        if (plainSelect.getGroupBy() != null) {
+        if (!groupingSets.isEmpty()) {
+            Set<String> union = new LinkedHashSet<>();
+            groupingSets.forEach(union::addAll);
+            groupByColumns.addAll(union);
+        } else if (plainSelect.getGroupBy() != null) {
             // getGroupByExpressions() returns a raw ExpressionList (no <T>
             // carried through at this call site) -- cast each element
             // explicitly rather than relying on an unchecked foreach.
@@ -437,6 +455,18 @@ public final class SqlQueryTranslator {
                     throw new IllegalArgumentException("GROUP BY only supports plain columns: " + raw);
                 }
                 groupByColumns.add(column.getColumnName());
+            }
+        }
+        if (!groupingFunctions.isEmpty() && groupingSets.isEmpty()) {
+            throw new IllegalArgumentException("GROUPING()/GROUPING_ID() requires GROUPING SETS/CUBE/ROLLUP "
+                    + "in the same query's GROUP BY: " + plainSelect);
+        }
+        for (GroupingSpec spec : groupingFunctions) {
+            for (String column : spec.columns()) {
+                if (!groupByColumns.contains(column)) {
+                    throw new IllegalArgumentException("GROUPING()/GROUPING_ID() column '" + column
+                            + "' must be one of the query's GROUP BY columns: " + plainSelect);
+                }
             }
         }
         if (!computedColumns.isEmpty() && !groupByColumns.isEmpty()) {
@@ -463,7 +493,8 @@ public final class SqlQueryTranslator {
             limit = longLiteral(plainSelect.getLimit().getRowCount());
         }
 
-        return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, computedColumns, windowFunctions);
+        return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, computedColumns,
+                windowFunctions, groupingSets, groupingFunctions);
     }
 
     /** SQL engine, computed SELECT expressions increment 1: {@code +}/{@code -}/{@code *}/{@code /} only -- no scalar functions, no {@code CASE}, no string concatenation. */
@@ -570,6 +601,7 @@ public final class SqlQueryTranslator {
         List<String> joinColumns = new ArrayList<>();
         List<AggregateSpec> aggregates = new ArrayList<>();
         List<ComputedColumnSpec> computedColumns = new ArrayList<>();
+        List<GroupingSpec> groupingFunctions = new ArrayList<>();
         for (SelectItem<?> item : plainSelect.getSelectItems()) {
             Expression expr = item.getExpression();
             if (expr instanceof Column column) {
@@ -584,7 +616,12 @@ public final class SqlQueryTranslator {
                 throw new IllegalArgumentException("A window function combined with a JOIN or a WHERE-clause "
                         + "IN/EXISTS/scalar subquery is not supported yet (single table only): " + expr);
             } else if (expr instanceof Function function) {
-                aggregates.add(toJoinAggregateSpec(function, item, allAliases));
+                GroupingSpec groupingSpec = toGroupingSpec(function, item, allAliases);
+                if (groupingSpec != null) {
+                    groupingFunctions.add(groupingSpec);
+                } else {
+                    aggregates.add(toJoinAggregateSpec(function, item, allAliases));
+                }
             } else if (isArithmeticExpression(expr)) {
                 computedColumns.add(toComputedColumnSpec(expr, item, allAliases));
             } else {
@@ -597,13 +634,30 @@ public final class SqlQueryTranslator {
                     + "function is not supported yet: " + plainSelect);
         }
 
+        List<List<String>> groupingSets = extractGroupingSets(plainSelect.getGroupBy(), allAliases);
         List<String> groupByColumns = new ArrayList<>();
-        if (plainSelect.getGroupBy() != null) {
+        if (!groupingSets.isEmpty()) {
+            Set<String> union = new LinkedHashSet<>();
+            groupingSets.forEach(union::addAll);
+            groupByColumns.addAll(union);
+        } else if (plainSelect.getGroupBy() != null) {
             for (Object raw : plainSelect.getGroupBy().getGroupByExpressions()) {
                 if (!(raw instanceof Column column)) {
                     throw new IllegalArgumentException("GROUP BY only supports plain columns: " + raw);
                 }
                 groupByColumns.add(requireQualifiedColumnName(column, allAliases));
+            }
+        }
+        if (!groupingFunctions.isEmpty() && groupingSets.isEmpty()) {
+            throw new IllegalArgumentException("GROUPING()/GROUPING_ID() requires GROUPING SETS/CUBE/ROLLUP "
+                    + "in the same query's GROUP BY: " + plainSelect);
+        }
+        for (GroupingSpec spec : groupingFunctions) {
+            for (String column : spec.columns()) {
+                if (!groupByColumns.contains(column)) {
+                    throw new IllegalArgumentException("GROUPING()/GROUPING_ID() column '" + column
+                            + "' must be one of the query's GROUP BY columns: " + plainSelect);
+                }
             }
         }
         if (!computedColumns.isEmpty() && !groupByColumns.isEmpty()) {
@@ -683,7 +737,8 @@ public final class SqlQueryTranslator {
         steps.addAll(subquerySteps);
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
-                groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns, List.of());
+                groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns, List.of(),
+                groupingSets, groupingFunctions);
     }
 
     private static JoinType joinType(Join join) {
@@ -753,6 +808,111 @@ public final class SqlQueryTranslator {
                     + "' doesn't match any joined table " + allAliases + ": " + column);
         }
         return column.getFullyQualifiedName();
+    }
+
+    /**
+     * {@code GROUPING SETS}/{@code CUBE}/{@code ROLLUP} (SQL engine
+     * increment): returns {@code List.of()} for an ordinary {@code GROUP
+     * BY} -- callers fall back to their own existing flat-column loop in
+     * that case, completely unchanged. Otherwise returns one entry per
+     * grouping set, each column already resolved via {@code allAliases}
+     * exactly like every other GROUP BY/ORDER BY column in this file
+     * ({@code null} for the plain, non-join path's bare column names;
+     * non-null, routed through {@link #requireQualifiedColumnName}, for a
+     * join).
+     *
+     * {@code CUBE(a, b, ...)} expands to the full powerset of its n
+     * columns (largest set first): {@code {a,b}, {a}, {b}, {}} for n=2.
+     * {@code ROLLUP(a, b, ...)} expands to its n+1 hierarchical prefixes:
+     * {@code {a,b}, {a}, {}} for n=2. Plain SQL has no row-order guarantee
+     * without an explicit {@code ORDER BY} regardless, so this enumeration
+     * order is a deliberate, tested implementation choice, not something
+     * a query can rely on semantically.
+     */
+    private static List<List<String>> extractGroupingSets(GroupByElement groupBy, Set<String> allAliases) {
+        if (groupBy == null) {
+            return List.of();
+        }
+        List<ExpressionList<Expression>> explicitSets = groupBy.getGroupingSets();
+        if (explicitSets != null && !explicitSets.isEmpty()) {
+            List<List<String>> sets = new ArrayList<>();
+            for (ExpressionList<Expression> set : explicitSets) {
+                sets.add(groupingColumnNames(set, allAliases));
+            }
+            return sets;
+        }
+        ExpressionList<?> plain = groupBy.getGroupByExpressions();
+        if (plain != null && plain.size() == 1 && plain.get(0) instanceof Function fn) {
+            String name = fn.getName().toUpperCase();
+            if (name.equals("CUBE") || name.equals("ROLLUP")) {
+                ExpressionList<?> params = fn.getParameters();
+                if (params == null || params.isEmpty()) {
+                    throw new IllegalArgumentException(name + "() requires at least one column argument: " + fn);
+                }
+                List<String> columns = groupingColumnNames(params, allAliases);
+                return name.equals("CUBE") ? cubeOf(columns) : rollupOf(columns);
+            }
+        }
+        return List.of();
+    }
+
+    private static List<String> groupingColumnNames(Iterable<?> expressions, Set<String> allAliases) {
+        List<String> names = new ArrayList<>();
+        for (Object raw : expressions) {
+            if (!(raw instanceof Column column)) {
+                throw new IllegalArgumentException("GROUPING SETS/CUBE/ROLLUP only supports plain columns: " + raw);
+            }
+            names.add(allAliases == null ? column.getColumnName() : requireQualifiedColumnName(column, allAliases));
+        }
+        return names;
+    }
+
+    private static List<List<String>> cubeOf(List<String> columns) {
+        List<List<String>> sets = new ArrayList<>();
+        int n = columns.size();
+        for (int mask = (1 << n) - 1; mask >= 0; mask--) {
+            List<String> set = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                if ((mask & (1 << i)) != 0) {
+                    set.add(columns.get(i));
+                }
+            }
+            sets.add(set);
+        }
+        return sets;
+    }
+
+    private static List<List<String>> rollupOf(List<String> columns) {
+        List<List<String>> sets = new ArrayList<>();
+        for (int i = columns.size(); i >= 0; i--) {
+            sets.add(new ArrayList<>(columns.subList(0, i)));
+        }
+        return sets;
+    }
+
+    /**
+     * {@code GROUPING(col)}/{@code GROUPING_ID(col1, ..., colN)} -- see
+     * {@code execution.GroupingSpec}'s own javadoc. {@code GROUPING}
+     * requires exactly one argument; {@code GROUPING_ID} accepts one or
+     * more. Both produce the same shape -- {@code GROUPING(col)} is just
+     * {@code GROUPING_ID}'s one-column case.
+     */
+    private static GroupingSpec toGroupingSpec(Function function, SelectItem<?> item, Set<String> allAliases) {
+        String name = function.getName().toUpperCase();
+        boolean isGroupingId = name.equals("GROUPING_ID");
+        if (!isGroupingId && !name.equals("GROUPING")) {
+            return null;
+        }
+        if (item.getAlias() == null) {
+            throw new IllegalArgumentException(name + " requires an alias, e.g. " + name + "(col) AS name: " + function);
+        }
+        ExpressionList<?> params = function.getParameters();
+        if (params == null || params.isEmpty() || (!isGroupingId && params.size() != 1)) {
+            throw new IllegalArgumentException(name + " requires " + (isGroupingId ? "at least one" : "exactly one")
+                    + " plain column argument: " + function);
+        }
+        List<String> columns = groupingColumnNames(params, allAliases);
+        return new GroupingSpec(columns, item.getUnquotedAliasName());
     }
 
     /** Same as {@link #toAggregateSpec}, except its column argument must be table-qualified (a join's combined output is alias-qualified). */
@@ -1019,6 +1179,10 @@ public final class SqlQueryTranslator {
 
         PlainSelect inner = innerPlainSelect(innerSelect, cmp);
         SqlQuery innerQuery = translateStatement(inner);
+        if (!innerQuery.groupingSets().isEmpty()) {
+            throw new IllegalArgumentException("GROUPING SETS/CUBE/ROLLUP inside a scalar subquery "
+                    + "is not supported yet: " + cmp);
+        }
 
         return new SqlQuery.ScalarSubquery(outerColumn.getTable().getName(), outerColumn.getColumnName(),
                 swapped ? flip(op) : op, innerQuery);

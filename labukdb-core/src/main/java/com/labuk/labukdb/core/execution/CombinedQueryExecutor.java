@@ -36,6 +36,26 @@ public final class CombinedQueryExecutor {
                                      List<String> groupByColumns, List<AggregateSpec> aggregates,
                                      List<SortKey> sortKeys, long limit,
                                      BufferAllocator allocator) throws IOException {
+        return execute(files, projectedColumns, groupByColumns, List.of(), aggregates, List.of(),
+                sortKeys, limit, allocator);
+    }
+
+    /**
+     * {@code GROUPING SETS}/{@code CUBE}/{@code ROLLUP} (SQL engine
+     * increment): same decode-and-combine loop as the plain overload
+     * above, except when {@code groupingSets} is non-empty the combined
+     * root is aggregated via {@link AggregateOperator#aggregateWithGroupingSets}
+     * instead of the single-grouping-set {@link AggregateOperator#aggregate}
+     * -- every other caller (every existing call site, which only ever
+     * passes an empty {@code groupingSets}/{@code groupingFunctions} via
+     * the plain overload) keeps running the exact original code path,
+     * unchanged.
+     */
+    public VectorSchemaRoot execute(List<FileScan> files, List<String> projectedColumns,
+                                     List<String> groupByColumns, List<List<String>> groupingSets,
+                                     List<AggregateSpec> aggregates, List<GroupingSpec> groupingFunctions,
+                                     List<SortKey> sortKeys, long limit,
+                                     BufferAllocator allocator) throws IOException {
         VectorSchemaRoot current = null;
         try {
             for (FileScan file : files) {
@@ -50,9 +70,11 @@ public final class CombinedQueryExecutor {
                 }
             }
 
-            if (!groupByColumns.isEmpty() || !aggregates.isEmpty()) {
-                VectorSchemaRoot aggregated = new AggregateOperator().aggregate(
-                        List.of(current), groupByColumns, aggregates, allocator);
+            if (!groupByColumns.isEmpty() || !aggregates.isEmpty() || !groupingSets.isEmpty()) {
+                VectorSchemaRoot aggregated = groupingSets.isEmpty()
+                        ? new AggregateOperator().aggregate(List.of(current), groupByColumns, aggregates, allocator)
+                        : new AggregateOperator().aggregateWithGroupingSets(
+                                List.of(current), groupByColumns, groupingSets, aggregates, groupingFunctions, allocator);
                 current.close();
                 current = aggregated;
             }

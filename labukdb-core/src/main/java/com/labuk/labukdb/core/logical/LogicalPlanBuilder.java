@@ -30,8 +30,9 @@ public final class LogicalPlanBuilder {
         if (query.predicate() != null) {
             plan = new Filter(plan, query.predicate());
         }
-        if (!query.groupByColumns().isEmpty() || !query.aggregates().isEmpty()) {
-            plan = new Aggregate(plan, query.groupByColumns(), query.aggregates());
+        if (!query.groupByColumns().isEmpty() || !query.aggregates().isEmpty() || !query.groupingSets().isEmpty()) {
+            plan = new Aggregate(plan, query.groupByColumns(), query.aggregates(),
+                    query.groupingSets(), query.groupingFunctions());
         }
         // Window functions increment 1: query.orderBy()/query.limit() may
         // reference a window function's own output alias, which isn't a
@@ -115,8 +116,9 @@ public final class LogicalPlanBuilder {
         // AggregateOperator/SortLimitOperator run on the combined output
         // unchanged.
         LogicalPlan plan = accumulated;
-        if (!query.groupByColumns().isEmpty() || !query.aggregates().isEmpty()) {
-            plan = new Aggregate(plan, query.groupByColumns(), query.aggregates());
+        if (!query.groupByColumns().isEmpty() || !query.aggregates().isEmpty() || !query.groupingSets().isEmpty()) {
+            plan = new Aggregate(plan, query.groupByColumns(), query.aggregates(),
+                    query.groupingSets(), query.groupingFunctions());
         }
         if (!query.orderBy().isEmpty()) {
             plan = new Sort(plan, query.orderBy());

@@ -9,6 +9,7 @@ import com.labuk.labukdb.core.execution.ComputedColumnOperator;
 import com.labuk.labukdb.core.execution.ComputedColumnSpec;
 import com.labuk.labukdb.core.execution.ComputedExpr;
 import com.labuk.labukdb.core.execution.FileScan;
+import com.labuk.labukdb.core.execution.GroupingSpec;
 import com.labuk.labukdb.core.execution.HashJoinOperator;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.PredicateFilterOperator;
@@ -193,6 +194,10 @@ final class QueryCommand {
                         ? resolved.aggregate().groupByColumns() : List.of();
                 List<AggregateSpec> aggregates = resolved.aggregate() != null
                         ? resolved.aggregate().aggregates() : List.of();
+                List<List<String>> groupingSets = resolved.aggregate() != null
+                        ? resolved.aggregate().groupingSets() : List.of();
+                List<GroupingSpec> groupingFunctions = resolved.aggregate() != null
+                        ? resolved.aggregate().groupingFunctions() : List.of();
                 // Window functions need the full, unsorted, unlimited combined
                 // result -- ranking/running values depend on every matching
                 // row, so the outer ORDER BY/LIMIT must apply strictly after
@@ -207,7 +212,8 @@ final class QueryCommand {
                         : resolved.limit() != null ? resolved.limit().limit() : -1;
 
                 try (VectorSchemaRoot combined = new CombinedQueryExecutor().execute(resolved.files(),
-                        resolved.columns(), groupByColumns, aggregates, sortKeys, limitValue, allocator)) {
+                        resolved.columns(), groupByColumns, groupingSets, aggregates, groupingFunctions,
+                        sortKeys, limitValue, allocator)) {
                     VectorSchemaRoot result = hasComputedColumns
                             ? new ComputedColumnOperator().project(combined, query.columns(), query.computedColumns(), allocator)
                             : combined;
@@ -347,6 +353,8 @@ final class QueryCommand {
         List<AggregateSpec> finalAggregates = query.aggregates();
         List<SortKey> finalOrderBy = query.orderBy();
         List<ComputedColumnSpec> finalComputedColumns = query.computedColumns();
+        List<List<String>> finalGroupingSets = query.groupingSets();
+        List<GroupingSpec> finalGroupingFunctions = query.groupingFunctions();
         String finalBaseAlias = query.baseAlias();
         if (newSteps.isEmpty()) {
             // This query only took the alias-qualified, join-shaped
@@ -372,12 +380,16 @@ final class QueryCommand {
             finalComputedColumns = query.computedColumns().stream()
                     .map(c -> new ComputedColumnSpec(stripComputedExpr(c.expr()), c.outputName()))
                     .toList();
+            finalGroupingSets = query.groupingSets().stream().map(QueryCommand::stripAliases).toList();
+            finalGroupingFunctions = query.groupingFunctions().stream()
+                    .map(g -> new GroupingSpec(stripAliases(g.columns()), g.outputName()))
+                    .toList();
             finalBaseAlias = null;
         }
 
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
                 finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom(),
-                finalComputedColumns, query.windowFunctions()));
+                finalComputedColumns, query.windowFunctions(), finalGroupingSets, finalGroupingFunctions));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
@@ -639,9 +651,12 @@ final class QueryCommand {
             }
 
             if (execution.aggregate() != null) {
-                VectorSchemaRoot aggregated = new AggregateOperator().aggregate(
-                        List.of(current), execution.aggregate().groupByColumns(),
-                        execution.aggregate().aggregates(), allocator);
+                VectorSchemaRoot aggregated = execution.aggregate().groupingSets().isEmpty()
+                        ? new AggregateOperator().aggregate(List.of(current), execution.aggregate().groupByColumns(),
+                                execution.aggregate().aggregates(), allocator)
+                        : new AggregateOperator().aggregateWithGroupingSets(List.of(current),
+                                execution.aggregate().groupByColumns(), execution.aggregate().groupingSets(),
+                                execution.aggregate().aggregates(), execution.aggregate().groupingFunctions(), allocator);
                 current.close();
                 current = aggregated;
             }
@@ -796,11 +811,13 @@ final class QueryCommand {
 
         List<String> groupByColumns = resolved.aggregate() != null ? resolved.aggregate().groupByColumns() : List.of();
         List<AggregateSpec> aggregates = resolved.aggregate() != null ? resolved.aggregate().aggregates() : List.of();
+        List<List<String>> groupingSets = resolved.aggregate() != null ? resolved.aggregate().groupingSets() : List.of();
+        List<GroupingSpec> groupingFunctions = resolved.aggregate() != null ? resolved.aggregate().groupingFunctions() : List.of();
         List<SortKey> sortKeys = resolved.sort() != null ? resolved.sort().sortKeys() : List.of();
         long limitValue = resolved.limit() != null ? resolved.limit().limit() : -1;
 
         VectorSchemaRoot result = new CombinedQueryExecutor().execute(resolved.files(), resolved.columns(),
-                groupByColumns, aggregates, sortKeys, limitValue, allocator);
+                groupByColumns, groupingSets, aggregates, groupingFunctions, sortKeys, limitValue, allocator);
         return result == null ? Optional.empty() : Optional.of(result);
     }
 
@@ -855,9 +872,12 @@ final class QueryCommand {
             }
 
             if (execution.aggregate() != null) {
-                VectorSchemaRoot aggregated = new AggregateOperator().aggregate(
-                        List.of(current), execution.aggregate().groupByColumns(),
-                        execution.aggregate().aggregates(), allocator);
+                VectorSchemaRoot aggregated = execution.aggregate().groupingSets().isEmpty()
+                        ? new AggregateOperator().aggregate(List.of(current), execution.aggregate().groupByColumns(),
+                                execution.aggregate().aggregates(), allocator)
+                        : new AggregateOperator().aggregateWithGroupingSets(List.of(current),
+                                execution.aggregate().groupByColumns(), execution.aggregate().groupingSets(),
+                                execution.aggregate().aggregates(), execution.aggregate().groupingFunctions(), allocator);
                 current.close();
                 current = aggregated;
             }
