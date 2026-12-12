@@ -33,6 +33,7 @@ import com.labuk.labukdb.core.logical.JoinCostModel;
 import com.labuk.labukdb.core.logical.JoinExecution;
 import com.labuk.labukdb.core.logical.ResolvedScan;
 import com.labuk.labukdb.core.logical.RuleBasedOptimizer;
+import com.labuk.labukdb.core.planner.ComparisonOp;
 import com.labuk.labukdb.core.planner.NormalizedScanPlan;
 import com.labuk.labukdb.core.planner.PartitionValueSubstituter;
 import com.labuk.labukdb.core.planner.Predicate;
@@ -157,6 +158,10 @@ final class QueryCommand {
             SqlQuery rawQuery = ((SqlStatement.Single) statement).query();
             if (rawQuery.derivedFrom() != null) {
                 runSqlDerivedTable(rawQuery, catalog, parsed, allocator);
+                return;
+            }
+            if (rawQuery.lateralJoin() != null) {
+                runSqlLateral(rawQuery, catalog, parsed, allocator);
                 return;
             }
             Optional<SqlQuery> resolvedQuery = resolveScalarSubqueries(rawQuery, catalog, parsed, allocator);
@@ -389,7 +394,8 @@ final class QueryCommand {
 
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
                 finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom(),
-                finalComputedColumns, query.windowFunctions(), finalGroupingSets, finalGroupingFunctions));
+                finalComputedColumns, query.windowFunctions(), finalGroupingSets, finalGroupingFunctions,
+                query.lateralJoin()));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
@@ -490,25 +496,37 @@ final class QueryCommand {
         }
     }
 
-    /** Same boxed-value pattern {@code HashJoinOperator}/{@code AggregateOperator} already use for their own key/value extraction -- a null cell returns null, same "never matches" meaning the caller already handles for zero rows. */
+    /** Row 0 only -- a scalar subquery's result is always exactly one row by the time this is called. */
     private static Comparable<?> scalarCellValue(FieldVector vector) {
-        if (vector.isNull(0)) {
+        return scalarCellValue(vector, 0);
+    }
+
+    /**
+     * Same boxed-value pattern {@code HashJoinOperator}/{@code
+     * AggregateOperator} already use for their own key/value extraction --
+     * a null cell returns null, same "never matches" meaning every caller
+     * already handles. Also backs a LATERAL join's per-outer-row
+     * correlation value lookup ({@code runSqlLateral}) -- same type
+     * coverage, now parameterized by row instead of always reading row 0.
+     */
+    private static Comparable<?> scalarCellValue(FieldVector vector, int row) {
+        if (vector.isNull(row)) {
             return null;
         }
         if (vector instanceof org.apache.arrow.vector.IntVector v) {
-            return (long) v.get(0);
+            return (long) v.get(row);
         }
         if (vector instanceof org.apache.arrow.vector.BigIntVector v) {
-            return v.get(0);
+            return v.get(row);
         }
         if (vector instanceof org.apache.arrow.vector.Float4Vector v) {
-            return (double) v.get(0);
+            return (double) v.get(row);
         }
         if (vector instanceof org.apache.arrow.vector.Float8Vector v) {
-            return v.get(0);
+            return v.get(row);
         }
         if (vector instanceof org.apache.arrow.vector.VarCharVector v) {
-            return new String(v.get(0), java.nio.charset.StandardCharsets.UTF_8);
+            return new String(v.get(row), java.nio.charset.StandardCharsets.UTF_8);
         }
         throw new IllegalArgumentException("Scalar subquery's result column type isn't supported as a comparison literal yet: "
                 + vector.getClass().getSimpleName());
@@ -1000,6 +1018,227 @@ final class QueryCommand {
         } finally {
             current.close();
         }
+    }
+
+    /**
+     * {@code FROM base, LATERAL (SELECT ...) AS alias} / {@code CROSS
+     * JOIN LATERAL} / {@code LEFT JOIN LATERAL ... ON true} -- see {@link
+     * SqlQuery.LateralJoin}'s own javadoc for why this is a genuine
+     * nested-loop join, not a {@code HashJoinOperator} build/probe.
+     *
+     * Both sides are materialized exactly once via {@link
+     * #materializeForUnion} -- the outer table with {@code query}'s own
+     * predicate pushed down via real decode (identical to any ordinary
+     * single-table query), the lateral subquery's base table with its own
+     * non-correlated filter pushed down the same way, {@code ORDER BY}/
+     * {@code LIMIT} deliberately withheld (those apply per correlated
+     * group, not globally -- see {@link #expandLateral}). {@link
+     * #expandLateral} then does the actual per-outer-row correlation
+     * filter + sort + limit + widen-and-concatenate work.
+     */
+    private static void runSqlLateral(SqlQuery query, TableCatalog catalog, CliArgs parsed,
+                                        BufferAllocator allocator) throws Exception {
+        SqlQuery.LateralJoin lateral = query.lateralJoin();
+        SqlQuery innerQuery = lateral.innerQuery();
+        String outerAlias = lateral.outerAlias();
+        String innerAlias = innerQuery.baseAlias();
+
+        // Every bare physical column actually needed from the outer table:
+        // its own share of the final SELECT/ORDER BY, plus every
+        // correlation key's left (outer) column.
+        Set<String> outerColumnsNeeded = new LinkedHashSet<>();
+        for (String c : query.columns()) {
+            if (c.startsWith(outerAlias + ".")) {
+                outerColumnsNeeded.add(c.substring(outerAlias.length() + 1));
+            }
+        }
+        for (SortKey k : query.orderBy()) {
+            if (k.column().startsWith(outerAlias + ".")) {
+                outerColumnsNeeded.add(k.column().substring(outerAlias.length() + 1));
+            }
+        }
+        for (SqlQuery.JoinKeyPair key : lateral.correlationKeys()) {
+            outerColumnsNeeded.add(key.leftColumn());
+        }
+
+        SqlQuery outerMaterializationQuery = new SqlQuery(query.table(), null, List.copyOf(outerColumnsNeeded),
+                query.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
+                List.of(), List.of(), List.of(), List.of(), null);
+        Optional<VectorSchemaRoot> outerResult = materializeForUnion(outerMaterializationQuery, catalog, parsed, allocator);
+        if (outerResult.isEmpty()) {
+            System.out.println("0 row(s)");
+            return;
+        }
+        VectorSchemaRoot outerRoot = outerResult.get();
+
+        try {
+            // The lateral subquery's own ORDER BY/LIMIT are deliberately
+            // withheld here -- they're a per-correlated-group operation
+            // (applied once per outer row in expandLateral), not a global
+            // one; materializing with them here would compute "top N
+            // overall", not "top N per outer row". Also needs every
+            // correlation key's right (inner) column and ORDER BY column
+            // decoded even when not in the subquery's own SELECT list --
+            // e.g. "SELECT amount FROM orders o WHERE o.customer_id = c.id"
+            // never selects customer_id, but expandLateral's per-outer-row
+            // filter still needs it to apply the correlation.
+            Set<String> innerColumnsNeeded = new LinkedHashSet<>(innerQuery.columns());
+            for (SqlQuery.JoinKeyPair key : lateral.correlationKeys()) {
+                innerColumnsNeeded.add(key.rightColumn());
+            }
+            for (SortKey k : innerQuery.orderBy()) {
+                innerColumnsNeeded.add(k.column());
+            }
+            SqlQuery innerMaterializationQuery = new SqlQuery(innerQuery.table(), null, List.copyOf(innerColumnsNeeded),
+                    innerQuery.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
+                    List.of(), List.of(), List.of(), List.of(), null);
+            Optional<VectorSchemaRoot> innerResult = materializeForUnion(innerMaterializationQuery, catalog, parsed, allocator);
+            if (innerResult.isEmpty()) {
+                if (!lateral.preserveOuterRows()) {
+                    System.out.println("0 row(s)");
+                    return;
+                }
+                throw new IllegalArgumentException("LEFT JOIN LATERAL where the lateral subquery's own table '"
+                        + innerQuery.table() + "' has no matching files is not supported yet (every NULL-widened "
+                        + "row would need that table's schema, which isn't available without at least one file)");
+            }
+            VectorSchemaRoot innerRoot = innerResult.get();
+            try {
+                VectorSchemaRoot combined = expandLateral(outerRoot, outerAlias, innerRoot, innerAlias, lateral, allocator);
+                try {
+                    VectorSchemaRoot result = combined;
+                    if (!query.orderBy().isEmpty() || query.limit() >= 0) {
+                        VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(combined, query.orderBy(), query.limit(), allocator);
+                        result = sorted;
+                    }
+                    try {
+                        VectorSchemaRoot toPrint = query.columns().isEmpty() ? result
+                                : projectColumns(result, query.columns(), allocator);
+                        try {
+                            printHeader(toPrint);
+                            printRows(toPrint, toPrint.getRowCount());
+                            System.out.println();
+                            System.out.println(toPrint.getRowCount() + " row(s)");
+                        } finally {
+                            if (toPrint != result) {
+                                toPrint.close();
+                            }
+                        }
+                    } finally {
+                        if (result != combined) {
+                            result.close();
+                        }
+                    }
+                } finally {
+                    combined.close();
+                }
+            } finally {
+                innerRoot.close();
+            }
+        } finally {
+            outerRoot.close();
+        }
+    }
+
+    /**
+     * The nested-loop core of a LATERAL join: for each outer row, applies
+     * {@code lateral.correlationKeys()} as an equality filter against the
+     * already-materialized {@code innerRoot} (via {@link
+     * PredicateFilterOperator} -- a {@code NULL} correlation value short-
+     * circuits to zero matches directly, SQL's "NULL = anything is never
+     * true" rule, without even building a predicate for it), then {@code
+     * lateral.innerQuery()}'s own {@code ORDER BY}/{@code LIMIT} (via
+     * {@link SortLimitOperator}), then widens (outer columns ++ inner
+     * columns, {@code NULL}-padding the inner side for an unmatched outer
+     * row when {@code preserveOuterRows}, dropping it entirely otherwise)
+     * and concatenates via {@link VectorSchemaRootAppender} -- the exact
+     * same widen-and-concatenate shape {@code AggregateOperator
+     * .aggregateWithGroupingSets} already uses for an omitted
+     * grouping-set column.
+     */
+    private static VectorSchemaRoot expandLateral(VectorSchemaRoot outerRoot, String outerAlias,
+                                                     VectorSchemaRoot innerRoot, String innerAlias,
+                                                     SqlQuery.LateralJoin lateral, BufferAllocator allocator) {
+        int outerFieldCount = outerRoot.getFieldVectors().size();
+        List<Field> combinedFields = new ArrayList<>();
+        for (Field f : outerRoot.getSchema().getFields()) {
+            combinedFields.add(new Field(outerAlias + "." + f.getName(), f.getFieldType(), f.getChildren()));
+        }
+        for (Field f : innerRoot.getSchema().getFields()) {
+            combinedFields.add(new Field(innerAlias + "." + f.getName(), f.getFieldType(), f.getChildren()));
+        }
+        Schema combinedSchema = new Schema(combinedFields);
+
+        VectorSchemaRoot combined = VectorSchemaRoot.create(combinedSchema, allocator);
+        combined.allocateNew();
+        combined.setRowCount(0);
+
+        List<SortKey> innerOrderBy = lateral.innerQuery().orderBy();
+        long innerLimit = lateral.innerQuery().limit();
+
+        for (int outerRow = 0; outerRow < outerRoot.getRowCount(); outerRow++) {
+            boolean anyCorrelationNull = false;
+            Predicate correlationPredicate = null;
+            for (SqlQuery.JoinKeyPair key : lateral.correlationKeys()) {
+                Comparable<?> value = scalarCellValue(outerRoot.getVector(key.leftColumn()), outerRow);
+                if (value == null) {
+                    anyCorrelationNull = true;
+                    break;
+                }
+                Predicate cmp = Predicate.compare(key.rightColumn(), ComparisonOp.EQ, value);
+                correlationPredicate = correlationPredicate == null ? cmp : Predicate.and(correlationPredicate, cmp);
+            }
+
+            VectorSchemaRoot matched;
+            if (anyCorrelationNull) {
+                matched = VectorSchemaRoot.create(innerRoot.getSchema(), allocator);
+                matched.allocateNew();
+                matched.setRowCount(0);
+            } else {
+                try (VectorSchemaRoot filtered = new PredicateFilterOperator().filter(innerRoot, correlationPredicate, allocator)) {
+                    matched = new SortLimitOperator().sortAndLimit(filtered, innerOrderBy, innerLimit, allocator);
+                }
+            }
+            try (VectorSchemaRoot rowBatch = buildLateralRowBatch(combinedSchema, outerRoot, outerRow, matched,
+                    lateral.preserveOuterRows(), outerFieldCount, allocator)) {
+                if (rowBatch.getRowCount() > 0) {
+                    VectorSchemaRootAppender.append(combined, rowBatch);
+                }
+            } finally {
+                matched.close();
+            }
+        }
+        return combined;
+    }
+
+    /** One outer row's contribution: 0 rows (unmatched, dropped), 1 NULL-widened row (unmatched, preserved), or one row per matched/sorted/limited inner row -- see {@link #expandLateral}'s own javadoc. */
+    private static VectorSchemaRoot buildLateralRowBatch(Schema combinedSchema, VectorSchemaRoot outerRoot, int outerRow,
+                                                            VectorSchemaRoot matched, boolean preserveOuterRows,
+                                                            int outerFieldCount, BufferAllocator allocator) {
+        int matchedRows = matched.getRowCount();
+        int rowCount = matchedRows > 0 ? matchedRows : (preserveOuterRows ? 1 : 0);
+
+        VectorSchemaRoot batch = VectorSchemaRoot.create(combinedSchema, allocator);
+        batch.allocateNew();
+        List<FieldVector> batchVectors = batch.getFieldVectors();
+        for (int r = 0; r < rowCount; r++) {
+            for (int c = 0; c < outerFieldCount; c++) {
+                batchVectors.get(c).copyFromSafe(outerRow, r, outerRoot.getVector(c));
+            }
+        }
+        if (matchedRows > 0) {
+            for (int r = 0; r < matchedRows; r++) {
+                for (int c = 0; c < matched.getFieldVectors().size(); c++) {
+                    batchVectors.get(outerFieldCount + c).copyFromSafe(r, r, matched.getVector(c));
+                }
+            }
+        }
+        // else rowCount == 1 (preserveOuterRows, zero matches): every inner
+        // field stays exactly as allocateNew() leaves it -- NULL -- same
+        // widening convention AggregateOperator.aggregateWithGroupingSets
+        // already uses for an omitted grouping-set column.
+        batch.setRowCount(rowCount);
+        return batch;
     }
 
     private static void printResolvedSummary(String displayName, String versionLabel, ResolvedScan resolved) {

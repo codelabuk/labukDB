@@ -115,25 +115,40 @@ import java.util.List;
  *              deduplicated union of every entry here instead of a single
  *              flat list) -- see {@code core.logical.Aggregate}'s own
  *              javadoc for the execution side. Supported for a plain
- *              single-table query and for a {@code JOIN}; rejected at
- *              translation time for a derived table's outer query, a
- *              {@code UNION} branch, or a scalar subquery's inner query,
- *              the same "narrower execution scope than parsing, named not
- *              silent" boundary {@code computedColumns}/{@code
- *              windowFunctions} already use above.
+ *              single-table query, a {@code JOIN}, and a {@code UNION}
+ *              branch (each branch materializes independently regardless);
+ *              rejected at translation time for a derived table's outer
+ *              query or a scalar subquery's inner query, the same
+ *              "narrower execution scope than parsing, named not silent"
+ *              boundary {@code computedColumns}/{@code windowFunctions}
+ *              already use above.
  * @param groupingFunctions {@code GROUPING(col)}/{@code GROUPING_ID(col,
  *              ...)} SELECT items -- see {@code execution.GroupingSpec}'s
  *              own javadoc. Always empty when {@code groupingSets} is
  *              empty (translation time rejects one without the other,
  *              same as {@code computedColumns} without {@code
  *              groupByColumns}).
+ * @param lateralJoin {@code FROM base, LATERAL (SELECT ...) AS alias} /
+ *              {@code CROSS JOIN LATERAL (...)} / {@code LEFT JOIN
+ *              LATERAL (...) ON true} -- see {@link LateralJoin}'s own
+ *              javadoc. {@code null} for every other query shape;
+ *              mutually exclusive with {@code joins} and {@code
+ *              derivedFrom} (never both non-empty/non-null). When
+ *              non-null, {@code table}/{@code baseAlias} name the
+ *              <em>outer</em> (left) table -- same convention a join-
+ *              shaped query already uses for its base table -- and
+ *              {@code columns} holds fully-qualified names (either
+ *              {@code baseAlias.col} or the lateral subquery's own
+ *              alias-qualified column), same convention {@code joins}
+ *              already uses.
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
                         List<SortKey> orderBy, long limit, List<JoinStep> joins,
                         List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom,
                         List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
-                        List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions) {
+                        List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,
+                        LateralJoin lateralJoin) {
 
     /**
      * One step of a left-deep join chain: joins the table/alias
@@ -231,5 +246,67 @@ public record SqlQuery(String table, String baseAlias, List<String> columns, Pre
      * handles that recursively, not this record.
      */
     public record ScalarSubquery(String outerTableAlias, String outerColumn, ComparisonOp op, SqlQuery innerQuery) {
+    }
+
+    /**
+     * {@code LATERAL (SELECT ...)} in {@code FROM}/a join: the subquery may
+     * reference the outer table's columns (unlike an ordinary derived
+     * table, whose inner query is translated with zero awareness of
+     * anything outside it), and is logically re-evaluated once per outer
+     * row -- a genuinely different execution shape from every {@code
+     * JoinStep} (always a {@code HashJoinOperator} build/probe over a
+     * fully, independently materialized table), needed specifically
+     * because the common motivating case (the lateral subquery's own
+     * {@code ORDER BY ... LIMIT n}, e.g. "top 3 orders per customer") is a
+     * per-correlated-group windowing operation no flat hash join can
+     * express -- a lateral subquery with no {@code ORDER BY}/{@code LIMIT}
+     * of its own is observably identical to an ordinary equi-{@code JOIN}
+     * and gains nothing from this path.
+     *
+     * {@code core.cli.QueryCommand} executes this as a real nested-loop
+     * join: the inner table is decoded and {@code innerQuery.predicate()}
+     * applied exactly once (a genuine optimization -- that part never
+     * depends on which outer row is current), then for each outer row,
+     * {@code core.execution.PredicateFilterOperator} applies {@code
+     * correlationKeys} as an equality filter against that one already-
+     * materialized result and {@code core.execution.SortLimitOperator}
+     * applies {@code innerQuery.orderBy()}/{@code innerQuery.limit()} --
+     * explicitly O(outer row count) in-memory filter/sort/limit passes,
+     * not a rewrite into a single hash join (no decorrelation attempted).
+     *
+     * <b>Scope, stated plainly:</b> exactly one lateral step, immediately
+     * following a single base table, with no other explicit {@code JOIN}
+     * in the same query (rejected at translation time) -- see {@code
+     * SqlQueryTranslator#translateLateralJoin}'s own javadoc for the full
+     * list of narrower-than-general-SQL boundaries (the lateral
+     * subquery's own shape, the outer query's {@code WHERE}/aggregate
+     * restrictions).
+     *
+     * @param outerAlias the outer (base) table's own alias.
+     * @param innerQuery the lateral subquery, already translated as an
+     *              ordinary single-table {@code SqlQuery} -- its {@code
+     *              predicate}/{@code orderBy}/{@code limit} are exactly
+     *              what the subquery's own {@code WHERE} (minus the
+     *              correlation conjunct(s), already extracted into {@code
+     *              correlationKeys})/{@code ORDER BY}/{@code LIMIT} said.
+     * @param correlationKeys one entry per {@code inner.col = outer.col}
+     *              equality found in the subquery's own {@code WHERE} --
+     *              same {@code (outerAlias, outerColumn, innerColumn)}
+     *              shape {@link JoinKeyPair} already uses, found via
+     *              {@code SqlQueryTranslator#splitSubqueryWhere}. Never
+     *              empty (a lateral subquery with no correlation at all is
+     *              rejected at translation time, same rule {@code EXISTS}
+     *              already enforces).
+     * @param preserveOuterRows {@code true} for {@code LEFT JOIN LATERAL}
+     *              (an outer row with zero matching inner rows still
+     *              appears once, every inner column {@code NULL} --
+     *              same widening idea {@code core.execution.AggregateOperator
+     *              .aggregateWithGroupingSets} already uses for an omitted
+     *              grouping-set column); {@code false} for {@code CROSS
+     *              JOIN LATERAL} / the comma-join form (such an outer row
+     *              is dropped entirely).
+     */
+    public record LateralJoin(String outerAlias, SqlQuery innerQuery,
+                               List<JoinKeyPair> correlationKeys, boolean preserveOuterRows) {
     }
 }

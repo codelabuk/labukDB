@@ -46,6 +46,7 @@ import net.sf.jsqlparser.statement.select.AllColumns;
 import net.sf.jsqlparser.statement.select.FromItem;
 import net.sf.jsqlparser.statement.select.GroupByElement;
 import net.sf.jsqlparser.statement.select.Join;
+import net.sf.jsqlparser.statement.select.LateralSubSelect;
 import net.sf.jsqlparser.statement.select.OrderByElement;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PlainSelect;
@@ -312,6 +313,20 @@ public final class SqlQueryTranslator {
 
         List<Join> joins = plainSelect.getJoins();
         boolean hasExplicitJoins = joins != null && !joins.isEmpty();
+        // LATERAL (SQL engine increment): detected before the general JOIN
+        // path below, since it's a genuinely different execution shape (see
+        // SqlQuery.LateralJoin's own javadoc) -- scoped to exactly one
+        // lateral step, with no other explicit JOIN alongside it.
+        if (hasExplicitJoins) {
+            long lateralCount = joins.stream().filter(j -> j.getRightItem() instanceof LateralSubSelect).count();
+            if (lateralCount > 0) {
+                if (joins.size() > 1 || lateralCount > 1) {
+                    throw new IllegalArgumentException(
+                            "LATERAL combined with another JOIN in the same query is not supported yet: " + plainSelect);
+                }
+                return translateLateralJoin(plainSelect, table, joins.get(0));
+            }
+        }
         // A WHERE-clause IN/EXISTS/NOT IN/NOT EXISTS subquery decorrelates
         // into a SEMI/ANTI join step even when there's no explicit JOIN
         // keyword at all -- route it through the same join-shaped path,
@@ -331,7 +346,7 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
                 shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
-                shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions());
+                shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(), null);
     }
 
     /**
@@ -393,7 +408,190 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
                 shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(),
-                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of());
+                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null);
+    }
+
+    /**
+     * {@code FROM base, LATERAL (SELECT ...) AS alias} / {@code CROSS JOIN
+     * LATERAL (...)} / {@code LEFT JOIN LATERAL (...) ON true} -- see
+     * {@link SqlQuery.LateralJoin}'s own javadoc for the execution side.
+     *
+     * <b>Scope, stated plainly:</b>
+     * <ul>
+     *   <li>Exactly one lateral step, immediately following the base
+     *       table -- {@link #translateStatement} never calls this method
+     *       when more than one {@code Join} is present.</li>
+     *   <li>The lateral subquery itself: a plain, single-table {@code
+     *       SELECT <bare columns> FROM <table> [alias] [WHERE ...]
+     *       [ORDER BY ...] [LIMIT n]} -- no {@code JOIN}, {@code GROUP
+     *       BY}, aggregate, computed expression, or window function
+     *       inside it.</li>
+     *   <li>Its {@code WHERE} must contain at least one top-level {@code
+     *       AND}-combined {@code inner.col = outer.col} equality (same
+     *       rule {@code EXISTS} already enforces), found via {@link
+     *       #splitSubqueryWhere}, reused unchanged.</li>
+     *   <li>Only the comma-join form, {@code CROSS JOIN LATERAL}, and
+     *       {@code LEFT JOIN LATERAL ... ON <anything>} are accepted --
+     *       the {@code ON} expression itself is never evaluated;
+     *       correlation must live entirely inside the subquery's own
+     *       {@code WHERE} (matching the common {@code ON true} idiom).</li>
+     *   <li>The outer query's own {@code WHERE} may only reference the
+     *       outer table's alias (a conjunct naming the lateral alias is
+     *       rejected -- move it inside the lateral subquery's own {@code
+     *       WHERE} instead); {@code GROUP BY}/aggregates/computed
+     *       expressions/window functions combined with a lateral join
+     *       are all rejected too. The outer query's own {@code ORDER BY}/
+     *       {@code LIMIT} (applied after the full lateral expansion) are
+     *       allowed.</li>
+     * </ul>
+     */
+    private static SqlQuery translateLateralJoin(PlainSelect outer, Table baseTable, Join lateralJoinNode) {
+        if (!(lateralJoinNode.getRightItem() instanceof LateralSubSelect lateral)) {
+            throw new IllegalArgumentException("Expected a LATERAL subquery: " + lateralJoinNode);
+        }
+        if (!lateralJoinNode.isSimple() && !lateralJoinNode.isCross() && !lateralJoinNode.isLeft()) {
+            throw new IllegalArgumentException("LATERAL join type is not supported yet -- use the comma-join "
+                    + "form, CROSS JOIN LATERAL, or LEFT JOIN LATERAL ... ON true: " + lateralJoinNode);
+        }
+        if (lateral.getAlias() == null) {
+            throw new IllegalArgumentException(
+                    "A LATERAL subquery requires an alias, e.g. LATERAL (SELECT ...) AS t: " + lateralJoinNode);
+        }
+        boolean preserveOuterRows = lateralJoinNode.isLeft();
+
+        PlainSelect inner;
+        try {
+            inner = lateral.getPlainSelect();
+        } catch (ClassCastException e) {
+            throw new IllegalArgumentException("A LATERAL subquery must be a plain SELECT, not UNION/etc.: " + lateralJoinNode);
+        }
+        if (inner.getJoins() != null && !inner.getJoins().isEmpty()) {
+            throw new IllegalArgumentException("A LATERAL subquery with its own JOIN is not supported yet: " + lateralJoinNode);
+        }
+        if (!(inner.getFromItem() instanceof Table innerTable)) {
+            throw new IllegalArgumentException(
+                    "A LATERAL subquery's FROM must be a plain table, not a nested subquery: " + lateralJoinNode);
+        }
+        if (inner.getGroupBy() != null) {
+            throw new IllegalArgumentException("A LATERAL subquery with GROUP BY is not supported yet: " + lateralJoinNode);
+        }
+
+        String outerAlias = aliasOrName(baseTable);
+        String innerAlias = lateral.getAlias().getName();
+        if (outerAlias.equals(innerAlias)) {
+            throw new IllegalArgumentException("The LATERAL subquery's alias collides with the outer table's alias: " + lateralJoinNode);
+        }
+
+        List<String> innerColumns = new ArrayList<>();
+        for (SelectItem<?> item : inner.getSelectItems()) {
+            if (!(item.getExpression() instanceof Column column)) {
+                throw new IllegalArgumentException("A LATERAL subquery's SELECT only supports plain columns: " + item);
+            }
+            innerColumns.add(column.getColumnName());
+        }
+
+        List<SqlQuery.JoinKeyPair> correlationKeys = new ArrayList<>();
+        List<Expression> ownFilterConjuncts = new ArrayList<>();
+        List<SqlQuery.ScalarSubquery> ownScalars = new ArrayList<>();
+        if (inner.getWhere() != null) {
+            splitSubqueryWhere(inner.getWhere(), innerAlias, Set.of(outerAlias), correlationKeys, ownFilterConjuncts, ownScalars);
+        }
+        if (correlationKeys.isEmpty()) {
+            throw new IllegalArgumentException("A LATERAL subquery with no correlation to the outer table is not "
+                    + "supported yet -- needs at least one 'inner.col = outer.col' condition in its WHERE: " + lateralJoinNode);
+        }
+        if (!ownScalars.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "A scalar subquery inside a LATERAL subquery's own WHERE is not supported yet: " + lateralJoinNode);
+        }
+
+        List<SortKey> innerOrderBy = new ArrayList<>();
+        if (inner.getOrderByElements() != null) {
+            for (OrderByElement element : inner.getOrderByElements()) {
+                if (!(element.getExpression() instanceof Column column)) {
+                    throw new IllegalArgumentException("A LATERAL subquery's ORDER BY only supports plain columns: " + element);
+                }
+                innerOrderBy.add(new SortKey(column.getColumnName(), element.isAsc()));
+            }
+        }
+        long innerLimit = -1;
+        if (inner.getLimit() != null && inner.getLimit().getRowCount() != null) {
+            innerLimit = longLiteral(inner.getLimit().getRowCount());
+        }
+
+        SqlQuery innerQuery = new SqlQuery(innerTable.getName(), innerAlias, innerColumns,
+                buildConjunctionPredicate(ownFilterConjuncts), List.of(), List.of(), innerOrderBy, innerLimit,
+                List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null);
+
+        Set<String> allAliases = Set.of(outerAlias, innerAlias);
+        List<String> outerColumns = new ArrayList<>();
+        for (SelectItem<?> item : outer.getSelectItems()) {
+            if (!(item.getExpression() instanceof Column column)) {
+                throw new IllegalArgumentException("A LATERAL join's SELECT only supports plain columns: " + item);
+            }
+            String qualified = requireQualifiedColumnName(column, allAliases);
+            if (qualified.startsWith(innerAlias + ".") && !innerColumns.contains(column.getColumnName())) {
+                throw new IllegalArgumentException("Column '" + qualified + "' isn't in the LATERAL subquery's "
+                        + "own SELECT list " + innerColumns + ": " + item);
+            }
+            outerColumns.add(qualified);
+        }
+        if (outer.getGroupBy() != null) {
+            throw new IllegalArgumentException("GROUP BY combined with a LATERAL join is not supported yet: " + outer);
+        }
+
+        Predicate outerPredicate = null;
+        if (outer.getWhere() != null) {
+            List<Expression> outerConjuncts = new ArrayList<>();
+            flattenAndConjuncts(outer.getWhere(), outerConjuncts);
+            for (Expression conjunct : outerConjuncts) {
+                Set<String> tables = new LinkedHashSet<>();
+                collectColumnTables(conjunct, tables);
+                if (tables.contains(innerAlias) || !tables.equals(Set.of(outerAlias))) {
+                    throw new IllegalArgumentException("WHERE referencing the LATERAL subquery's own alias is "
+                            + "not supported yet -- move the condition inside the LATERAL subquery's own WHERE "
+                            + "instead: " + conjunct);
+                }
+                Predicate p = toPredicate(conjunct);
+                outerPredicate = outerPredicate == null ? p : Predicate.and(outerPredicate, p);
+            }
+        }
+
+        List<SortKey> outerOrderBy = new ArrayList<>();
+        if (outer.getOrderByElements() != null) {
+            for (OrderByElement element : outer.getOrderByElements()) {
+                if (!(element.getExpression() instanceof Column column)) {
+                    throw new IllegalArgumentException("ORDER BY only supports plain columns, not expressions: " + element);
+                }
+                String qualified = requireQualifiedColumnName(column, allAliases);
+                if (qualified.startsWith(innerAlias + ".") && !innerColumns.contains(column.getColumnName())) {
+                    throw new IllegalArgumentException("Column '" + qualified + "' isn't in the LATERAL subquery's "
+                            + "own SELECT list " + innerColumns + ": " + element);
+                }
+                outerOrderBy.add(new SortKey(qualified, element.isAsc()));
+            }
+        }
+        long outerLimit = -1;
+        if (outer.getLimit() != null && outer.getLimit().getRowCount() != null) {
+            outerLimit = longLiteral(outer.getLimit().getRowCount());
+        }
+
+        SqlQuery.LateralJoin lateralJoinSpec = new SqlQuery.LateralJoin(outerAlias, innerQuery, correlationKeys, preserveOuterRows);
+        return new SqlQuery(baseTable.getName(), outerAlias, outerColumns, outerPredicate, List.of(), List.of(),
+                outerOrderBy, outerLimit, List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(),
+                lateralJoinSpec);
+    }
+
+    /** AND-flattens {@code expr} into {@code out}, same top-level-AND-only scope every other WHERE-splitting helper in this class shares. */
+    private static void flattenAndConjuncts(Expression expr, List<Expression> out) {
+        if (expr instanceof ParenthesedExpressionList<?> grouped && grouped.size() == 1) {
+            flattenAndConjuncts(grouped.get(0), out);
+        } else if (expr instanceof AndExpression and) {
+            flattenAndConjuncts(and.getLeftExpression(), out);
+            flattenAndConjuncts(and.getRightExpression(), out);
+        } else {
+            out.add(expr);
+        }
     }
 
     /** The columns/predicate/groupBy/aggregates/orderBy/limit/computedColumns/windowFunctions/groupingSets/groupingFunctions shape shared by the plain non-join path and a derived table's outer query -- see {@link #translateDerivedTable}'s own javadoc for why these can't be qualified/joined. */
@@ -738,7 +936,7 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
                 groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns, List.of(),
-                groupingSets, groupingFunctions);
+                groupingSets, groupingFunctions, null);
     }
 
     private static JoinType joinType(Join join) {
