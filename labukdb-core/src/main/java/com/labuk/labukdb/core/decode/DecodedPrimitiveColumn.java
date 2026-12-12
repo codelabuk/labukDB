@@ -11,6 +11,7 @@ import org.apache.arrow.vector.TimeStampMicroVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.parquet.column.ColumnReader;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 
 import java.math.BigDecimal;
@@ -52,6 +53,7 @@ final class DecodedPrimitiveColumn {
     private final String column;
     private final PrimitiveTypeName typeName;
     private final Integer decimalScale;
+    private final LogicalTypeAnnotation.TimeUnit timestampUnit;
     private final ColumnReader reader;
     private final int maxDefinitionLevel;
 
@@ -63,10 +65,12 @@ final class DecodedPrimitiveColumn {
     private Binary binaryValue;
 
     DecodedPrimitiveColumn(String column, PrimitiveTypeName typeName, Integer decimalScale,
+                           LogicalTypeAnnotation.TimeUnit timestampUnit,
                            ColumnReader reader, int maxDefinitionLevel) {
         this.column = column;
         this.typeName = typeName;
         this.decimalScale = decimalScale;
+        this.timestampUnit = timestampUnit;
         this.reader = reader;
         this.maxDefinitionLevel = maxDefinitionLevel;
     }
@@ -105,6 +109,10 @@ final class DecodedPrimitiveColumn {
             v.setSafe(destIndex, value);
             return;
         }
+        if (timestampUnit != null) {
+            ((TimeStampMicroVector) vector).setSafe(destIndex, ParquetTimestampCodec.toEpochMicros(longValue, timestampUnit));
+            return;
+        }
         switch (typeName) {
             case INT32 -> ((IntVector) vector).setSafe(destIndex, (int) longValue);
             case INT64 -> ((BigIntVector) vector).setSafe(destIndex, longValue);
@@ -135,6 +143,9 @@ final class DecodedPrimitiveColumn {
                 default -> throw new IllegalStateException(
                         "Decimal-annotated column '" + column + "' has unexpected physical type: " + typeName);
             };
+        }
+        if (timestampUnit != null) {
+            return ParquetTimestampCodec.microsToInstant(ParquetTimestampCodec.toEpochMicros(longValue, timestampUnit));
         }
         return switch (typeName) {
             case INT32 -> longValue; // already widened to long at decode time

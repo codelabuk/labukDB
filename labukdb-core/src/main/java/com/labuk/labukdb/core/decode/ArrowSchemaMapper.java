@@ -27,13 +27,17 @@ import java.util.Set;
  * cast it downstream).
  *
  * <b>Scope, stated plainly, for physical columns:</b> flat primitives only
- * - INT32, INT64, FLOAT, DOUBLE, BOOLEAN, INT96 (legacy timestamp - see
- * {@link Int96TimestampCodec}), BINARY (treated as UTF-8 string unless
- * decimal-annotated - see below), and DECIMAL (any of its four legal
- * physical encodings - INT32/INT64/FIXED_LEN_BYTE_ARRAY/BINARY - see
- * {@link DecimalCodec}; Decimal128 only, precision ≤38).
+ * - INT32, INT64 (plain, or TIMESTAMP-annotated at any of MILLIS/MICROS/
+ * NANOS precision - see {@link ParquetTimestampCodec}), FLOAT, DOUBLE,
+ * BOOLEAN, INT96 (legacy timestamp - see {@link Int96TimestampCodec}),
+ * BINARY (treated as UTF-8 string unless decimal-annotated - see below),
+ * and DECIMAL (any of its four legal physical encodings -
+ * INT32/INT64/FIXED_LEN_BYTE_ARRAY/BINARY - see {@link DecimalCodec};
+ * Decimal128 only, precision ≤38).
  * Not yet supported: nested/repeated (MAP, STRUCT) structure beyond
- * {@code LIST<primitive>} (see {@link NestedTypeDecoder}).
+ * {@code LIST<primitive>} (see {@link NestedTypeDecoder}); a TIMESTAMP
+ * column nested inside one of those is a named, deliberately deferred gap
+ * (status-table item #59), not something this class attempts.
  */
 final class ArrowSchemaMapper {
 
@@ -89,6 +93,16 @@ final class ArrowSchemaMapper {
             // (plain int/long/string) and FIXED_LEN_BYTE_ARRAY has no case at
             // all otherwise. See DecimalCodec for the four-way decode.
             return DecimalCodec.toArrowType(decimalType.getPrecision(), decimalType.getScale());
+        }
+        if (primitiveType.getLogicalTypeAnnotation()
+                instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation) {
+            // Same checked-first-before-the-switch shape as Decimal above --
+            // TIMESTAMP is only ever legal on INT64, so no case below needs
+            // to handle it. Always decoded into the same TimeStampMicroVector
+            // shape INT96 uses, regardless of the file's own precision/UTC-
+            // adjustment flag -- see ParquetTimestampCodec's own javadoc for
+            // why, and its caveat about non-UTC-adjusted timestamps.
+            return new ArrowType.Timestamp(TimeUnit.MICROSECOND, null);
         }
         PrimitiveTypeName typeName = primitiveType.getPrimitiveTypeName();
         switch (typeName) {

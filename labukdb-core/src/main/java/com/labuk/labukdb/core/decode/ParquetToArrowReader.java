@@ -235,8 +235,13 @@ public final class ParquetToArrowReader {
                                 instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation decimalType) {
                             decimalScale = decimalType.getScale();
                         }
+                        LogicalTypeAnnotation.TimeUnit timestampUnit = null;
+                        if (primitiveType.getLogicalTypeAnnotation()
+                                instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation timestampType) {
+                            timestampUnit = timestampType.getUnit();
+                        }
                         primitiveColumnsByName.put(type.getName(), new DecodedPrimitiveColumn(
-                                type.getName(), primitiveType.getPrimitiveTypeName(), decimalScale,
+                                type.getName(), primitiveType.getPrimitiveTypeName(), decimalScale, timestampUnit,
                                 reader, descriptor.getMaxDefinitionLevel()));
                     }
                 }

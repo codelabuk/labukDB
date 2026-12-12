@@ -126,6 +126,17 @@ final class RowGroupPruner {
             }
             return statValue; // shouldn't happen; pass through rather than guess
         }
+        // A modern (INT64-backed) TIMESTAMP's stat arrives as a plain Long in
+        // the column's own precision -- same disambiguation need as Decimal
+        // above, checked first since PredicateEvaluation needs an Instant
+        // (matching what DecodedPrimitiveColumn.predicateValue() produces for
+        // the same column), not a raw epoch count the literal can't coerce
+        // against.
+        if (primitiveType.getLogicalTypeAnnotation()
+                instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation timestampType
+                && statValue instanceof Number n) {
+            return ParquetTimestampCodec.microsToInstant(ParquetTimestampCodec.toEpochMicros(n.longValue(), timestampType.getUnit()));
+        }
         if (statValue instanceof Binary binary) {
             if (primitiveType.getPrimitiveTypeName() == PrimitiveTypeName.INT96) {
                 return Int96TimestampCodec.toInstant(binary);
