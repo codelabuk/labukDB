@@ -4,17 +4,20 @@ import com.labuk.labukdb.core.decode.DecimalCodec;
 import com.labuk.labukdb.core.storage.TableLocation;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
+import org.apache.arrow.vector.DateDayVector;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.TimeStampVector;
+import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.MapVector;
 import org.apache.arrow.vector.complex.StructVector;
+import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -50,8 +53,16 @@ import java.nio.charset.StandardCharsets;
  * code, not a new dependency or pattern.
  *
  * <b>Scope, stated plainly:</b> the same flat-primitive scope as the read
- * side's {@code ArrowSchemaMapper} minus INT96 plus two additions —
- * INT32, INT64, FLOAT, DOUBLE, BOOLEAN, UTF8 (BINARY), a modern
+ * side's {@code ArrowSchemaMapper} minus INT96 plus several additions —
+ * INT32, INT64, FLOAT, DOUBLE, BOOLEAN, UTF8 (BINARY annotated {@code
+ * StringLogicalTypeAnnotation}), plain {@code ArrowType.Binary} (BINARY
+ * with <em>no</em> logical annotation at all — raw, arbitrary bytes, kept
+ * distinct from the UTF8 case so a non-UTF8 byte string round-trips
+ * exactly rather than being forced through a UTF-8 decode it was never
+ * encoded as), {@code ArrowType.Date} of {@code DateUnit.DAY} only (Arrow's
+ * other unit, {@code MILLISECOND}, has no matching native Parquet
+ * encoding — that's what TIMESTAMP is for — so it's rejected rather than
+ * silently reinterpreted), a modern
  * {@code TIMESTAMP(isAdjustedToUTC=true, unit=MICROS)} logical type for
  * Arrow {@code Timestamp} columns of <em>any</em> unit (second/milli/
  * micro/nano) or timezone-awareness — {@link #toMicros} converts every
@@ -66,6 +77,17 @@ import java.nio.charset.StandardCharsets;
  * Spark's legacy encoding, which this engine only ever needed to decode
  * for compatibility, never a format a new writer should intentionally
  * produce.
+ *
+ * <b>DATE and plain BINARY are top-level-only</b>, the same deliberate
+ * restriction TIMESTAMP and DECIMAL already carry here (see {@link
+ * #appendCell} vs. {@link #appendPrimitiveValue}) — a value nested inside
+ * a LIST/MAP/STRUCT of one of these types would build a schema {@code
+ * NestedTypeDecoder}'s read side has no matching leaf-type support for,
+ * so encoding is restricted to where it can actually round-trip. Writing
+ * a nested DATE/plain-BINARY column fails loud (an {@code
+ * UnsupportedOperationException} from {@link #appendPrimitiveValue}'s own
+ * fallback) rather than silently producing a file this project's own
+ * reader can't decode.
  *
  * <b>{@code LIST}/{@code MAP}/{@code STRUCT}, any depth of nesting</b> —
  * the write-side mirror of {@code decode.NestedTypeDecoder}: the same four
@@ -164,6 +186,13 @@ public final class ArrowToParquetWriter {
             BigDecimal value = ((DecimalVector) vector).getObject(row);
             byte[] bytes = DecimalCodec.toFixedLengthBytes(value, decimalType.getScale());
             group.append(name, Binary.fromConstantByteArray(bytes));
+        } else if (type instanceof ArrowType.Date dateType) {
+            if (dateType.getUnit() != DateUnit.DAY) {
+                throw unsupported(name, type);
+            }
+            group.append(name, ((DateDayVector) vector).get(row));
+        } else if (type instanceof ArrowType.Binary) {
+            group.append(name, Binary.fromConstantByteArray(((VarBinaryVector) vector).get(row)));
         } else if (type instanceof ArrowType.List) {
             appendListCell(group.addGroup(name), (ListVector) vector, row);
         } else if (type instanceof ArrowType.Map) {
@@ -332,6 +361,16 @@ public final class ArrowToParquetWriter {
         if (type instanceof ArrowType.Utf8) {
             return Types.primitive(PrimitiveTypeName.BINARY, repetition)
                     .as(LogicalTypeAnnotation.stringType()).named(name);
+        }
+        if (type instanceof ArrowType.Binary) {
+            return Types.primitive(PrimitiveTypeName.BINARY, repetition).named(name);
+        }
+        if (type instanceof ArrowType.Date dateType) {
+            if (dateType.getUnit() != DateUnit.DAY) {
+                throw unsupported(name, type);
+            }
+            return Types.primitive(PrimitiveTypeName.INT32, repetition)
+                    .as(LogicalTypeAnnotation.dateType()).named(name);
         }
         if (type instanceof ArrowType.Timestamp) {
             return Types.primitive(PrimitiveTypeName.INT64, repetition)

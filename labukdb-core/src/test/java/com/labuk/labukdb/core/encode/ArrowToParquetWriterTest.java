@@ -114,10 +114,13 @@ class ArrowToParquetWriterTest {
      * TIMESTAMP(isAdjustedToUTC=true, unit=MICROS)} regardless of the
      * source column's own unit, so the raw {@code INT64} actually written
      * must always be in micros -- read it back via raw {@code
-     * GroupReadSupport} (not {@link ParquetToArrowReader}, which doesn't
-     * yet recognize the {@code TIMESTAMP} logical type on read -- a
-     * separate, pre-existing read-side gap, not this bug) to prove the
-     * scaling itself, independent of any Arrow-side reinterpretation.
+     * GroupReadSupport} (bypassing {@link ParquetToArrowReader} entirely)
+     * to prove the scaling itself, independent of any Arrow-side
+     * reinterpretation. {@code ParquetToArrowReader} does now correctly
+     * decode a real {@code TIMESTAMP} logical type (status item #56,
+     * fixed after this test was written) -- these tests just don't rely
+     * on that, since asserting against the raw written long is the more
+     * direct proof of this class's own scaling bug fix.
      */
     private long readRawLong(File file, String column) throws Exception {
         try (ParquetReader<Group> reader = ParquetReader
@@ -238,6 +241,84 @@ class ArrowToParquetWriterTest {
                     () -> new ArrowToParquetWriter().write(file, batch));
             assertTrue(thrown.getMessage().contains("39"), thrown.getMessage());
             batch.close();
+        }
+    }
+
+    /**
+     * Status-table item #57: {@code ArrowType.Date(DAY)} written as real
+     * Parquet {@code INT32 (DATE)}, read back through {@link
+     * ParquetToArrowReader} (fixed in the same item) as a real {@code
+     * DateDayVector}, not a plain {@code IntVector} -- the two-halves-agree
+     * proof {@code writeThenRead_decimalColumn_roundTripsExactly} already
+     * gives for DECIMAL.
+     */
+    @Test
+    void writeThenRead_dateColumn_roundTripsExactly(@TempDir File tempDir) throws Exception {
+        File file = new File(tempDir, "dates.parquet");
+        Field dateField = new Field("d", FieldType.nullable(new ArrowType.Date(org.apache.arrow.vector.types.DateUnit.DAY)), null);
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = VectorSchemaRoot.create(new Schema(List.of(dateField)), allocator)) {
+            batch.allocateNew();
+            org.apache.arrow.vector.DateDayVector dateVector = (org.apache.arrow.vector.DateDayVector) batch.getVector("d");
+            dateVector.setSafe(0, 19723); // 2024-01-15
+            dateVector.setNull(1);
+            batch.setRowCount(2);
+
+            new ArrowToParquetWriter().write(file, batch);
+
+            try (VectorSchemaRoot result = new ParquetToArrowReader().read(file, allocator, null, null)) {
+                assertEquals(new ArrowType.Date(org.apache.arrow.vector.types.DateUnit.DAY), result.getVector("d").getField().getType());
+                org.apache.arrow.vector.DateDayVector resultVector = (org.apache.arrow.vector.DateDayVector) result.getVector("d");
+                assertEquals(19723, resultVector.get(0));
+                assertTrue(resultVector.isNull(1));
+            }
+        }
+    }
+
+    @Test
+    void write_millisecondUnitDate_rejectedAtSchemaBuildTime(@TempDir File tempDir) throws Exception {
+        File file = new File(tempDir, "baddate.parquet");
+        Field dateField = new Field("d", FieldType.nullable(new ArrowType.Date(org.apache.arrow.vector.types.DateUnit.MILLISECOND)), null);
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = VectorSchemaRoot.create(new Schema(List.of(dateField)), allocator)) {
+            batch.allocateNew();
+            batch.setRowCount(0);
+
+            assertThrows(UnsupportedOperationException.class, () -> new ArrowToParquetWriter().write(file, batch));
+        }
+    }
+
+    /**
+     * Status-table item #57: {@code ArrowType.Binary} (distinct from
+     * {@code ArrowType.Utf8}) written as real Parquet {@code BINARY} with
+     * no logical annotation, read back as a real {@code VarBinaryVector}
+     * carrying the exact original bytes -- including a byte sequence
+     * that is not valid UTF-8, proving this doesn't get forced through a
+     * lossy UTF-8 decode the way it would if {@code ArrowSchemaMapper}
+     * still treated every BINARY column as a string (the bug this item
+     * fixes).
+     */
+    @Test
+    void writeThenRead_plainBinaryColumn_roundTripsExactly(@TempDir File tempDir) throws Exception {
+        File file = new File(tempDir, "binary.parquet");
+        Field binaryField = new Field("raw", FieldType.nullable(ArrowType.Binary.INSTANCE), null);
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = VectorSchemaRoot.create(new Schema(List.of(binaryField)), allocator)) {
+            batch.allocateNew();
+            org.apache.arrow.vector.VarBinaryVector binaryVector = (org.apache.arrow.vector.VarBinaryVector) batch.getVector("raw");
+            byte[] notValidUtf8 = new byte[] {(byte) 0xFF, (byte) 0xFE, 0x00, 0x01, (byte) 0x80};
+            binaryVector.setSafe(0, notValidUtf8);
+            binaryVector.setNull(1);
+            batch.setRowCount(2);
+
+            new ArrowToParquetWriter().write(file, batch);
+
+            try (VectorSchemaRoot result = new ParquetToArrowReader().read(file, allocator, null, null)) {
+                assertEquals(ArrowType.Binary.INSTANCE, result.getVector("raw").getField().getType());
+                org.apache.arrow.vector.VarBinaryVector resultVector = (org.apache.arrow.vector.VarBinaryVector) result.getVector("raw");
+                assertArrayEquals(notValidUtf8, resultVector.get(0));
+                assertTrue(resultVector.isNull(1));
+            }
         }
     }
 

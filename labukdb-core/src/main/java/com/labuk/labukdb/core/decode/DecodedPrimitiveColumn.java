@@ -2,12 +2,14 @@ package com.labuk.labukdb.core.decode;
 
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
+import org.apache.arrow.vector.DateDayVector;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.TimeStampMicroVector;
+import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.parquet.column.ColumnReader;
 import org.apache.parquet.io.api.Binary;
@@ -54,6 +56,8 @@ final class DecodedPrimitiveColumn {
     private final PrimitiveTypeName typeName;
     private final Integer decimalScale;
     private final LogicalTypeAnnotation.TimeUnit timestampUnit;
+    private final boolean isDate;
+    private final boolean isRawBinary;
     private final ColumnReader reader;
     private final int maxDefinitionLevel;
 
@@ -65,12 +69,14 @@ final class DecodedPrimitiveColumn {
     private Binary binaryValue;
 
     DecodedPrimitiveColumn(String column, PrimitiveTypeName typeName, Integer decimalScale,
-                           LogicalTypeAnnotation.TimeUnit timestampUnit,
+                           LogicalTypeAnnotation.TimeUnit timestampUnit, boolean isDate, boolean isRawBinary,
                            ColumnReader reader, int maxDefinitionLevel) {
         this.column = column;
         this.typeName = typeName;
         this.decimalScale = decimalScale;
         this.timestampUnit = timestampUnit;
+        this.isDate = isDate;
+        this.isRawBinary = isRawBinary;
         this.reader = reader;
         this.maxDefinitionLevel = maxDefinitionLevel;
     }
@@ -113,6 +119,14 @@ final class DecodedPrimitiveColumn {
             ((TimeStampMicroVector) vector).setSafe(destIndex, ParquetTimestampCodec.toEpochMicros(longValue, timestampUnit));
             return;
         }
+        if (isDate) {
+            ((DateDayVector) vector).setSafe(destIndex, (int) longValue);
+            return;
+        }
+        if (isRawBinary) {
+            ((VarBinaryVector) vector).setSafe(destIndex, binaryValue.getBytes());
+            return;
+        }
         switch (typeName) {
             case INT32 -> ((IntVector) vector).setSafe(destIndex, (int) longValue);
             case INT64 -> ((BigIntVector) vector).setSafe(destIndex, longValue);
@@ -147,6 +161,22 @@ final class DecodedPrimitiveColumn {
         if (timestampUnit != null) {
             return ParquetTimestampCodec.microsToInstant(ParquetTimestampCodec.toEpochMicros(longValue, timestampUnit));
         }
+        // DATE needs no case of its own here -- it's physically INT32, and
+        // predicate comparison semantics (raw epoch-day count, widened to
+        // Long) are identical to a plain INT32 column; only writeTo's output
+        // *vector type* differs. isDate/isRawBinary are both unused in this
+        // method on purpose: a raw-binary column falls through to the
+        // existing BINARY case below like any other, same lossy-but-safe
+        // UTF-8 "decode" (Java's lenient decoder replaces invalid sequences,
+        // never throws) comparisons against this column always got, even
+        // before this fix -- PredicateMatcher treats a predicateValue() of
+        // null as a genuine SQL NULL (never matches, see its own javadoc),
+        // and PredicateEvaluation.coerce's String-literal branch always
+        // succeeds via String.valueOf regardless of the actual's type, so
+        // there is no "fails open, matches everything" representation to
+        // return here instead -- returning null would make every row
+        // silently fail a predicate referencing this column, which is worse
+        // than the lossy comparison this already-existing fallback gives.
         return switch (typeName) {
             case INT32 -> longValue; // already widened to long at decode time
             case INT64 -> longValue;

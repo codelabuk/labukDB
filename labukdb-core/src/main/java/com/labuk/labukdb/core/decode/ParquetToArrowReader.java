@@ -240,9 +240,15 @@ public final class ParquetToArrowReader {
                                 instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation timestampType) {
                             timestampUnit = timestampType.getUnit();
                         }
+                        boolean isDate = primitiveType.getLogicalTypeAnnotation()
+                                instanceof LogicalTypeAnnotation.DateLogicalTypeAnnotation;
+                        boolean isRawBinary = decimalScale == null
+                                && primitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY
+                                && !(primitiveType.getLogicalTypeAnnotation()
+                                        instanceof LogicalTypeAnnotation.StringLogicalTypeAnnotation);
                         primitiveColumnsByName.put(type.getName(), new DecodedPrimitiveColumn(
                                 type.getName(), primitiveType.getPrimitiveTypeName(), decimalScale, timestampUnit,
-                                reader, descriptor.getMaxDefinitionLevel()));
+                                isDate, isRawBinary, reader, descriptor.getMaxDefinitionLevel()));
                     }
                 }
 

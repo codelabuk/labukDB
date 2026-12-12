@@ -32,9 +32,10 @@ import java.util.Map;
  * exactly the primitive types {@code HashJoinOperator}/{@code
  * AggregateOperator} already handle elsewhere in this codebase —
  * {@code Int}/{@code BigInt}/{@code Float4}/{@code Float8}/{@code Bit}/
- * {@code VarChar}/{@code TimeStampMicro}. {@code DecimalVector} and nested
- * ({@code LIST}/{@code MAP}/{@code STRUCT}) columns get no min/max — a
- * named gap, not a silent one: {@link
+ * {@code VarChar}/{@code TimeStampMicro}. {@code DecimalVector}, {@code
+ * DateDayVector}, {@code VarBinaryVector} (plain, non-UTF8 binary), and
+ * nested ({@code LIST}/{@code MAP}/{@code STRUCT}) columns get no min/max —
+ * a named gap, not a silent one: {@link
  * com.labuk.labukdb.core.planner.FileStatsPruner} already treats a column
  * with no min/max as "can't prune, keep the file," the same fail-open
  * behavior a file with no stats at all gets, so omitting these columns'

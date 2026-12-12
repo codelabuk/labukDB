@@ -1,5 +1,6 @@
 package com.labuk.labukdb.core.decode;
 
+import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
@@ -27,10 +28,17 @@ import java.util.Set;
  * cast it downstream).
  *
  * <b>Scope, stated plainly, for physical columns:</b> flat primitives only
- * - INT32, INT64 (plain, or TIMESTAMP-annotated at any of MILLIS/MICROS/
+ * - INT32 (plain, or DATE-annotated - decoded as Arrow {@code
+ * ArrowType.Date(DateUnit.DAY)}, the only Parquet DATE precision that
+ * exists), INT64 (plain, or TIMESTAMP-annotated at any of MILLIS/MICROS/
  * NANOS precision - see {@link ParquetTimestampCodec}), FLOAT, DOUBLE,
  * BOOLEAN, INT96 (legacy timestamp - see {@link Int96TimestampCodec}),
- * BINARY (treated as UTF-8 string unless decimal-annotated - see below),
+ * BINARY (treated as UTF-8 string only when it actually carries a
+ * {@code StringLogicalTypeAnnotation} - which legacy {@code OriginalType
+ * .UTF8} normalizes to as well, confirmed empirically via {@code
+ * MessageTypeParser} rather than assumed, so this covers both the old and
+ * new annotation syntax - otherwise decoded as plain {@code
+ * ArrowType.Binary}, raw bytes, unless decimal-annotated - see below),
  * and DECIMAL (any of its four legal physical encodings -
  * INT32/INT64/FIXED_LEN_BYTE_ARRAY/BINARY - see {@link DecimalCodec};
  * Decimal128 only, precision ≤38).
@@ -104,6 +112,15 @@ final class ArrowSchemaMapper {
             // why, and its caveat about non-UTC-adjusted timestamps.
             return new ArrowType.Timestamp(TimeUnit.MICROSECOND, null);
         }
+        if (primitiveType.getLogicalTypeAnnotation()
+                instanceof LogicalTypeAnnotation.DateLogicalTypeAnnotation) {
+            // DATE is only ever legal on INT32, and Parquet has exactly one
+            // DATE precision (days since epoch) -- no unit ambiguity the way
+            // TIMESTAMP has, so no codec/conversion needed, just the right
+            // Arrow type (DecodedPrimitiveColumn.writeTo casts straight to
+            // DateDayVector, same raw int32 value either way).
+            return new ArrowType.Date(DateUnit.DAY);
+        }
         PrimitiveTypeName typeName = primitiveType.getPrimitiveTypeName();
         switch (typeName) {
             case INT32:
@@ -117,7 +134,18 @@ final class ArrowSchemaMapper {
             case BOOLEAN:
                 return ArrowType.Bool.INSTANCE;
             case BINARY:
-                return ArrowType.Utf8.INSTANCE;
+                // Only a StringLogicalTypeAnnotation (which legacy
+                // OriginalType.UTF8 normalizes to as well) means "this is
+                // text" -- anything else (no annotation at all) is genuinely
+                // raw bytes, and must stay that way rather than being forced
+                // through a UTF-8 decode (DecodedPrimitiveColumn.predicateValue
+                // and FileStatsCollector/RowGroupPruner would otherwise
+                // silently corrupt or garble non-UTF8 byte strings).
+                if (primitiveType.getLogicalTypeAnnotation()
+                        instanceof LogicalTypeAnnotation.StringLogicalTypeAnnotation) {
+                    return ArrowType.Utf8.INSTANCE;
+                }
+                return ArrowType.Binary.INSTANCE;
             case INT96:
                 // See Int96TimestampCodec for the decode itself and the
                 // timezone caveat (this reads INT96 as UTC directly, no

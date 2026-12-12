@@ -141,6 +141,16 @@ final class RowGroupPruner {
             if (primitiveType.getPrimitiveTypeName() == PrimitiveTypeName.INT96) {
                 return Int96TimestampCodec.toInstant(binary);
             }
+            // A genuinely raw (non-UTF8-annotated) BINARY column's stat
+            // still goes through the same UTF-8 "decode" as a real string
+            // column's -- same reasoning as DecodedPrimitiveColumn
+            // .predicateValue()'s matching comment: Java's lenient decoder
+            // never throws on invalid sequences, and PredicateEvaluation
+            // .coerce's String-literal branch always succeeds regardless of
+            // actual's type, so there's no safe "fails open" value to
+            // return instead -- this keeps pruning behavior for raw-binary
+            // columns exactly as before this fix (lossy but non-crashing),
+            // consistent with the per-row residual-filter behavior.
             return binary.toStringUsingUTF8();
         }
         return statValue;
