@@ -164,6 +164,10 @@ final class QueryCommand {
                 runSqlLateral(rawQuery, catalog, parsed, allocator);
                 return;
             }
+            if (rawQuery.recursiveCte() != null) {
+                runSqlRecursiveCte(rawQuery, catalog, parsed, allocator);
+                return;
+            }
             Optional<SqlQuery> resolvedQuery = resolveScalarSubqueries(rawQuery, catalog, parsed, allocator);
             if (resolvedQuery.isEmpty()) {
                 // SQL engine Phase 4 increment 2: a scalar subquery resolved
@@ -395,7 +399,7 @@ final class QueryCommand {
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
                 finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom(),
                 finalComputedColumns, query.windowFunctions(), finalGroupingSets, finalGroupingFunctions,
-                query.lateralJoin()));
+                query.lateralJoin(), query.recursiveCte()));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
@@ -979,7 +983,22 @@ final class QueryCommand {
             return;
         }
 
-        VectorSchemaRoot current = innerResult.get();
+        applyOuterPostProcessingAndPrint(innerResult.get(), query, allocator);
+    }
+
+    /**
+     * The common "materialized result -&gt; WHERE -&gt; GROUP BY/aggregates
+     * -&gt; ORDER BY/LIMIT -&gt; final SELECT projection -&gt; print" tail
+     * shared by a derived table's outer query ({@link #runSqlDerivedTable})
+     * and a recursive CTE's outer query ({@link #runSqlRecursiveCte}) --
+     * both already have their own inner result fully materialized in
+     * memory by the time this runs, with nothing left to push down to a
+     * file scan. Takes ownership of {@code materialized} (closes it, or
+     * whatever it gets replaced by along the way, exactly once).
+     */
+    private static void applyOuterPostProcessingAndPrint(VectorSchemaRoot materialized, SqlQuery query,
+                                                            BufferAllocator allocator) throws Exception {
+        VectorSchemaRoot current = materialized;
         try {
             if (query.predicate() != null) {
                 VectorSchemaRoot filtered = new PredicateFilterOperator().filter(current, query.predicate(), allocator);
@@ -1063,7 +1082,7 @@ final class QueryCommand {
 
         SqlQuery outerMaterializationQuery = new SqlQuery(query.table(), null, List.copyOf(outerColumnsNeeded),
                 query.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                List.of(), List.of(), List.of(), List.of(), null);
+                List.of(), List.of(), List.of(), List.of(), null, null);
         Optional<VectorSchemaRoot> outerResult = materializeForUnion(outerMaterializationQuery, catalog, parsed, allocator);
         if (outerResult.isEmpty()) {
             System.out.println("0 row(s)");
@@ -1091,7 +1110,7 @@ final class QueryCommand {
             }
             SqlQuery innerMaterializationQuery = new SqlQuery(innerQuery.table(), null, List.copyOf(innerColumnsNeeded),
                     innerQuery.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                    List.of(), List.of(), List.of(), List.of(), null);
+                    List.of(), List.of(), List.of(), List.of(), null, null);
             Optional<VectorSchemaRoot> innerResult = materializeForUnion(innerMaterializationQuery, catalog, parsed, allocator);
             if (innerResult.isEmpty()) {
                 if (!lateral.preserveOuterRows()) {
@@ -1239,6 +1258,155 @@ final class QueryCommand {
         // already uses for an omitted grouping-set column.
         batch.setRowCount(rowCount);
         return batch;
+    }
+
+    /** Safety cap on {@link #runSqlRecursiveCte}'s fixed-point loop -- a clear error, not a hang, for cyclic/non-terminating data. */
+    private static final int MAX_RECURSIVE_CTE_ITERATIONS = 10_000;
+
+    /**
+     * {@code WITH RECURSIVE alias [(cols)] AS (anchor UNION ALL recursive)
+     * SELECT ...} -- see {@link SqlQuery.RecursiveCte}'s own javadoc for
+     * the full scope. Semi-naive fixed-point iteration: the anchor
+     * materializes once, then each iteration evaluates the recursive
+     * branch against only the <em>previous</em> iteration's new rows (the
+     * "frontier") via {@link #evaluateRecursiveBranch}, appending its own
+     * new rows to the accumulated result, until an iteration produces zero
+     * new rows (the fixed point) or {@link #MAX_RECURSIVE_CTE_ITERATIONS}
+     * is hit. The outer query's own WHERE/GROUP BY/aggregates/ORDER BY/
+     * LIMIT then apply to the fully-resolved result via the exact same
+     * {@link #applyOuterPostProcessingAndPrint} a derived table's outer
+     * query already uses.
+     */
+    private static void runSqlRecursiveCte(SqlQuery query, TableCatalog catalog, CliArgs parsed,
+                                              BufferAllocator allocator) throws Exception {
+        SqlQuery.RecursiveCte cte = query.recursiveCte();
+        List<String> outputColumns = cte.outputColumns();
+
+        Optional<VectorSchemaRoot> anchorResult = materializeForUnion(cte.anchorTableQuery(), catalog, parsed, allocator);
+        if (anchorResult.isEmpty()) {
+            System.out.println("0 row(s)");
+            return;
+        }
+        VectorSchemaRoot anchorRoot;
+        try (VectorSchemaRoot rawAnchor = anchorResult.get()) {
+            anchorRoot = selectAndRename(rawAnchor, cte.anchorTableQuery().columns(), outputColumns, allocator);
+        }
+
+        VectorSchemaRoot result = anchorRoot;
+        VectorSchemaRoot frontier = anchorRoot;
+        boolean frontierOwnedSeparately = false;
+        int iterations = 0;
+        boolean success = false;
+        try {
+            while (frontier.getRowCount() > 0) {
+                if (++iterations > MAX_RECURSIVE_CTE_ITERATIONS) {
+                    throw new IllegalArgumentException("WITH RECURSIVE exceeded " + MAX_RECURSIVE_CTE_ITERATIONS
+                            + " iterations -- possible infinite/cyclic recursion");
+                }
+                VectorSchemaRoot nextFrontier = evaluateRecursiveBranch(cte.recursiveQuery(), cte.cteAlias(),
+                        outputColumns, frontier, catalog, parsed, allocator);
+                if (frontierOwnedSeparately) {
+                    frontier.close();
+                }
+                frontier = nextFrontier;
+                frontierOwnedSeparately = true;
+                if (frontier.getRowCount() > 0) {
+                    VectorSchemaRootAppender.append(result, frontier);
+                }
+            }
+            success = true;
+        } finally {
+            if (frontierOwnedSeparately) {
+                frontier.close();
+            }
+            if (!success) {
+                result.close();
+            }
+        }
+
+        applyOuterPostProcessingAndPrint(result, query, allocator);
+    }
+
+    /**
+     * One semi-naive iteration: evaluates {@code recursiveQuery}'s single
+     * {@code JOIN} step with {@code frontier} substituted for whichever
+     * side names {@code cteAlias} -- the real table side is resolved fresh
+     * from the catalog every iteration (its content never changes across
+     * iterations, but caching it is deliberately not done in this first
+     * pass). {@code frontier} is never resolved against the catalog.
+     * Returns the next frontier, renamed down to {@code outputColumns}
+     * (position-for-position with {@code recursiveQuery.columns()},
+     * alias-qualified -- a computed SELECT expression is rejected at
+     * translation time, so this positional mapping is always exact).
+     */
+    private static VectorSchemaRoot evaluateRecursiveBranch(SqlQuery recursiveQuery, String cteAlias,
+                                                                List<String> outputColumns, VectorSchemaRoot frontier,
+                                                                TableCatalog catalog, CliArgs parsed,
+                                                                BufferAllocator allocator) throws Exception {
+        SqlQuery.JoinStep step = recursiveQuery.joins().get(0);
+        boolean baseIsCte = cteAlias.equals(recursiveQuery.table());
+        String realAlias = baseIsCte ? step.rightAlias() : recursiveQuery.baseAlias();
+        String realTableName = baseIsCte ? step.rightTable() : recursiveQuery.table();
+
+        Set<String> realColumnsNeeded = new LinkedHashSet<>();
+        for (String c : recursiveQuery.columns()) {
+            if (c.startsWith(realAlias + ".")) {
+                realColumnsNeeded.add(c.substring(realAlias.length() + 1));
+            }
+        }
+        for (SqlQuery.JoinKeyPair key : step.keys()) {
+            realColumnsNeeded.add(baseIsCte ? key.rightColumn() : key.leftColumn());
+        }
+
+        SqlQuery realSideQuery = new SqlQuery(realTableName, null, List.copyOf(realColumnsNeeded),
+                baseIsCte ? step.rightPredicate() : recursiveQuery.predicate(),
+                List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
+                List.of(), List.of(), List.of(), List.of(), null, null);
+        Optional<VectorSchemaRoot> realSideResult = materializeForUnion(realSideQuery, catalog, parsed, allocator);
+        if (realSideResult.isEmpty()) {
+            throw new IllegalArgumentException("WITH RECURSIVE's recursive branch where its real table '"
+                    + realTableName + "' has no matching files is not supported yet (the join step can't "
+                    + "run without that table's schema)");
+        }
+        VectorSchemaRoot realSide = realSideResult.get();
+        VectorSchemaRoot rawResult;
+        try {
+            VectorSchemaRoot left = baseIsCte ? frontier : realSide;
+            VectorSchemaRoot right = baseIsCte ? realSide : frontier;
+            List<String> leftKeys = step.keys().stream().map(SqlQuery.JoinKeyPair::leftColumn).toList();
+            List<String> rightKeys = step.keys().stream().map(SqlQuery.JoinKeyPair::rightColumn).toList();
+            rawResult = new HashJoinOperator().join(step.type(), left, leftKeys, recursiveQuery.baseAlias(),
+                    right, rightKeys, step.rightAlias(), false, List.of(), allocator);
+        } finally {
+            realSide.close();
+        }
+        try {
+            return selectAndRename(rawResult, recursiveQuery.columns(), outputColumns, allocator);
+        } finally {
+            rawResult.close();
+        }
+    }
+
+    /** Selects {@code sourceNames} from {@code source} (by name, any order) into a new root with those columns renamed to {@code newNames}, position-for-position. */
+    private static VectorSchemaRoot selectAndRename(VectorSchemaRoot source, List<String> sourceNames,
+                                                       List<String> newNames, BufferAllocator allocator) {
+        List<Field> fields = new ArrayList<>();
+        for (int i = 0; i < sourceNames.size(); i++) {
+            Field f = source.getVector(sourceNames.get(i)).getField();
+            fields.add(new Field(newNames.get(i), f.getFieldType(), f.getChildren()));
+        }
+        VectorSchemaRoot result = VectorSchemaRoot.create(new Schema(fields), allocator);
+        result.allocateNew();
+        int rowCount = source.getRowCount();
+        for (int i = 0; i < sourceNames.size(); i++) {
+            FieldVector dest = result.getVector(i);
+            FieldVector src = source.getVector(sourceNames.get(i));
+            for (int r = 0; r < rowCount; r++) {
+                dest.copyFromSafe(r, r, src);
+            }
+        }
+        result.setRowCount(rowCount);
+        return result;
     }
 
     private static void printResolvedSummary(String displayName, String versionLabel, ResolvedScan resolved) {

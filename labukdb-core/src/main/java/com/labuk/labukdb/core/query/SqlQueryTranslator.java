@@ -55,6 +55,7 @@ import net.sf.jsqlparser.statement.select.SelectItem;
 import net.sf.jsqlparser.statement.select.SetOperation;
 import net.sf.jsqlparser.statement.select.SetOperationList;
 import net.sf.jsqlparser.statement.select.UnionOp;
+import net.sf.jsqlparser.statement.select.WithItem;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -303,6 +304,11 @@ public final class SqlQueryTranslator {
      * re-parsing.
      */
     private static SqlQuery translateStatement(PlainSelect plainSelect) {
+        List<WithItem<?>> withItems = plainSelect.getWithItemsList();
+        if (withItems != null && !withItems.isEmpty()) {
+            return translateRecursiveCte(plainSelect, withItems);
+        }
+
         FromItem fromItem = plainSelect.getFromItem();
         if (fromItem instanceof ParenthesedSelect derivedTable) {
             return translateDerivedTable(plainSelect, derivedTable);
@@ -346,7 +352,7 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
                 shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
-                shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(), null);
+                shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(), null, null);
     }
 
     /**
@@ -408,7 +414,7 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
                 shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(),
-                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null);
+                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null, null);
     }
 
     /**
@@ -521,7 +527,7 @@ public final class SqlQueryTranslator {
 
         SqlQuery innerQuery = new SqlQuery(innerTable.getName(), innerAlias, innerColumns,
                 buildConjunctionPredicate(ownFilterConjuncts), List.of(), List.of(), innerOrderBy, innerLimit,
-                List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null);
+                List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null, null);
 
         Set<String> allAliases = Set.of(outerAlias, innerAlias);
         List<String> outerColumns = new ArrayList<>();
@@ -579,7 +585,7 @@ public final class SqlQueryTranslator {
         SqlQuery.LateralJoin lateralJoinSpec = new SqlQuery.LateralJoin(outerAlias, innerQuery, correlationKeys, preserveOuterRows);
         return new SqlQuery(baseTable.getName(), outerAlias, outerColumns, outerPredicate, List.of(), List.of(),
                 outerOrderBy, outerLimit, List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(),
-                lateralJoinSpec);
+                lateralJoinSpec, null);
     }
 
     /** AND-flattens {@code expr} into {@code out}, same top-level-AND-only scope every other WHERE-splitting helper in this class shares. */
@@ -754,6 +760,197 @@ public final class SqlQueryTranslator {
         }
         throw new IllegalArgumentException("Computed SELECT expressions only support +, -, *, / over plain "
                 + "columns and numeric literals: " + expr);
+    }
+
+    /**
+     * {@code WITH RECURSIVE alias [(cols)] AS (anchor UNION ALL recursive)
+     * SELECT ...} -- see {@link SqlQuery.RecursiveCte}'s own javadoc for
+     * the full scope. Reached before every other {@code FROM}/{@code JOIN}
+     * dispatch in {@link #translateStatement}, since the outer query's own
+     * {@code FROM alias} would otherwise look like an ordinary single-table
+     * query referencing a table that happens to share the CTE's name.
+     */
+    private static SqlQuery translateRecursiveCte(PlainSelect outer, List<WithItem<?>> withItems) {
+        if (withItems.size() > 1) {
+            throw new IllegalArgumentException("Multiple CTEs in one WITH clause are not supported yet: " + outer);
+        }
+        WithItem<?> item = withItems.get(0);
+        if (!item.isRecursive()) {
+            throw new IllegalArgumentException("A non-recursive WITH is not supported yet (only WITH RECURSIVE): " + outer);
+        }
+        String cteAlias = item.getAliasName();
+
+        Select cteBody;
+        try {
+            cteBody = item.getSelect().getSelect();
+        } catch (ClassCastException e) {
+            throw new IllegalArgumentException("WITH RECURSIVE's body must be a SELECT: " + outer);
+        }
+        if (!(cteBody instanceof SetOperationList setOps) || setOps.getSelects().size() != 2
+                || setOps.getOperations().size() != 1) {
+            throw new IllegalArgumentException(
+                    "WITH RECURSIVE requires exactly 'anchor UNION ALL recursive' in its body: " + outer);
+        }
+        if (!(setOps.getOperations().get(0) instanceof UnionOp unionOp) || !unionOp.isAll()) {
+            throw new IllegalArgumentException("WITH RECURSIVE requires UNION ALL (not UNION/INTERSECT/EXCEPT) "
+                    + "between its anchor and recursive branch: " + outer);
+        }
+        if (!(setOps.getSelects().get(0) instanceof PlainSelect anchorPlain)
+                || !(setOps.getSelects().get(1) instanceof PlainSelect recursivePlain)) {
+            throw new IllegalArgumentException(
+                    "WITH RECURSIVE's anchor and recursive branches must each be a plain SELECT: " + outer);
+        }
+        if (referencesTableName(anchorPlain, cteAlias)) {
+            throw new IllegalArgumentException("WITH RECURSIVE's anchor branch must not reference the CTE itself: " + outer);
+        }
+
+        if (anchorPlain.getFromItem() == null) {
+            throw new IllegalArgumentException("WITH RECURSIVE's anchor branch must have a FROM table -- a "
+                    + "FROM-less anchor would need a computed SELECT expression to make the recursion advance, "
+                    + "which the recursive branch doesn't support (see this class's own javadoc for why): " + outer);
+        }
+        SqlQuery anchorTableQuery = translateStatement(anchorPlain);
+        if (anchorTableQuery.derivedFrom() != null || anchorTableQuery.lateralJoin() != null) {
+            throw new IllegalArgumentException(
+                    "WITH RECURSIVE's anchor branch with a subquery/LATERAL FROM is not supported yet: " + outer);
+        }
+        if (!anchorTableQuery.joins().isEmpty()) {
+            throw new IllegalArgumentException("WITH RECURSIVE's anchor branch with a JOIN is not supported yet: " + outer);
+        }
+        if (!anchorTableQuery.groupByColumns().isEmpty() || !anchorTableQuery.aggregates().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "WITH RECURSIVE's anchor branch with GROUP BY/aggregates is not supported yet: " + outer);
+        }
+        if (!anchorTableQuery.windowFunctions().isEmpty()) {
+            throw new IllegalArgumentException("WITH RECURSIVE's anchor branch with a window function is not supported yet: " + outer);
+        }
+        if (!anchorTableQuery.computedColumns().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "WITH RECURSIVE's anchor branch with a computed SELECT expression is not supported yet: " + outer);
+        }
+        if (anchorTableQuery.columns().isEmpty()) {
+            throw new IllegalArgumentException("WITH RECURSIVE's anchor branch SELECT only supports plain columns: " + outer);
+        }
+        List<String> anchorOutputColumns = anchorTableQuery.columns();
+
+        List<String> explicitOutputColumns = explicitColumnAliasList(item);
+        List<String> outputColumns;
+        if (explicitOutputColumns != null) {
+            if (explicitOutputColumns.size() != anchorOutputColumns.size()) {
+                throw new IllegalArgumentException("WITH RECURSIVE's column alias list size doesn't match the "
+                        + "anchor branch's own SELECT list: " + outer);
+            }
+            outputColumns = explicitOutputColumns;
+        } else {
+            outputColumns = anchorOutputColumns;
+        }
+
+        SqlQuery recursiveQuery = translateStatement(recursivePlain);
+        validateRecursiveBranchShape(recursiveQuery, cteAlias, outputColumns.size(), outer);
+
+        SqlQuery.RecursiveCte recursiveCte =
+                new SqlQuery.RecursiveCte(cteAlias, outputColumns, anchorTableQuery, recursiveQuery);
+
+        if (!(outer.getFromItem() instanceof Table outerFromTable) || !outerFromTable.getName().equals(cteAlias)) {
+            throw new IllegalArgumentException(
+                    "WITH RECURSIVE's outer query must select FROM the CTE's own name '" + cteAlias + "': " + outer);
+        }
+        if (outer.getJoins() != null && !outer.getJoins().isEmpty()) {
+            throw new IllegalArgumentException("WITH RECURSIVE's outer query combined with a JOIN is not supported yet: " + outer);
+        }
+
+        FlatQueryShape shape = buildFlatShape(outer);
+        List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
+                ? shape.columns() : List.of();
+
+        return new SqlQuery(null, cteAlias, effectiveColumns, shape.predicate(), shape.groupByColumns(),
+                shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
+                shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(),
+                null, recursiveCte);
+    }
+
+    /** {@code true} iff {@code plainSelect}'s own FROM or any JOIN's right side names {@code tableName}. */
+    private static boolean referencesTableName(PlainSelect plainSelect, String tableName) {
+        if (plainSelect.getFromItem() instanceof Table t && t.getName().equals(tableName)) {
+            return true;
+        }
+        if (plainSelect.getJoins() != null) {
+            for (Join j : plainSelect.getJoins()) {
+                if (j.getRightItem() instanceof Table t && t.getName().equals(tableName)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** {@code null} when the CTE declares no {@code alias(col1, col2, ...)} list of its own. */
+    private static List<String> explicitColumnAliasList(WithItem<?> item) {
+        List<SelectItem<?>> colItems = item.getWithItemList();
+        if (colItems == null || colItems.isEmpty()) {
+            return null;
+        }
+        List<String> names = new ArrayList<>();
+        for (SelectItem<?> colItem : colItems) {
+            if (!(colItem.getExpression() instanceof Column col)) {
+                throw new IllegalArgumentException("WITH RECURSIVE's column alias list only supports plain names: " + item);
+            }
+            names.add(col.getColumnName());
+        }
+        return names;
+    }
+
+    /**
+     * Validates the recursive branch's shape against {@link
+     * SqlQuery.RecursiveCte}'s scope: bare columns only, matching the
+     * anchor's column count; exactly one equi-{@code JOIN}; {@code
+     * cteAlias} named on exactly one side (base table or the join's new
+     * table), not both, not neither.
+     */
+    private static void validateRecursiveBranchShape(SqlQuery recursiveQuery, String cteAlias, int expectedColumnCount, PlainSelect outer) {
+        if (recursiveQuery.derivedFrom() != null || recursiveQuery.lateralJoin() != null) {
+            throw new IllegalArgumentException("WITH RECURSIVE's recursive branch must be a single JOIN against "
+                    + "the CTE, not a subquery/LATERAL: " + outer);
+        }
+        if (!recursiveQuery.groupByColumns().isEmpty() || !recursiveQuery.aggregates().isEmpty()) {
+            throw new IllegalArgumentException("WITH RECURSIVE's recursive branch with GROUP BY/aggregates is not supported yet: " + outer);
+        }
+        if (!recursiveQuery.windowFunctions().isEmpty()) {
+            throw new IllegalArgumentException("WITH RECURSIVE's recursive branch with a window function is not supported yet: " + outer);
+        }
+        if (!recursiveQuery.computedColumns().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "WITH RECURSIVE's recursive branch with a computed SELECT expression is not supported yet: " + outer);
+        }
+        if (recursiveQuery.columns().size() != expectedColumnCount) {
+            throw new IllegalArgumentException("WITH RECURSIVE's recursive branch SELECT list must match the "
+                    + "anchor branch's column count (" + expectedColumnCount + "): " + outer);
+        }
+        if (recursiveQuery.joins().isEmpty()) {
+            throw new IllegalArgumentException("WITH RECURSIVE's recursive branch without a JOIN against a real "
+                    + "table is not supported yet (see this class's own javadoc for why a self-reference-only "
+                    + "branch can't recurse meaningfully without a computed SELECT expression): " + outer);
+        }
+        if (recursiveQuery.joins().size() > 1) {
+            throw new IllegalArgumentException("WITH RECURSIVE's recursive branch with more than one JOIN is not supported yet: " + outer);
+        }
+        if (!recursiveQuery.joins().get(0).residualConditions().isEmpty()) {
+            throw new IllegalArgumentException("WITH RECURSIVE's recursive branch with a non-equi JOIN condition is not supported yet: " + outer);
+        }
+        if (!recursiveQuery.scalarSubqueries().isEmpty()
+                || recursiveQuery.joins().stream().anyMatch(j -> !j.scalarSubqueries().isEmpty())) {
+            throw new IllegalArgumentException("A scalar subquery inside WITH RECURSIVE's recursive branch is not supported yet: " + outer);
+        }
+        boolean baseIsCte = cteAlias.equals(recursiveQuery.table());
+        boolean joinedIsCte = cteAlias.equals(recursiveQuery.joins().get(0).rightTable());
+        if (baseIsCte && joinedIsCte) {
+            throw new IllegalArgumentException("WITH RECURSIVE's recursive branch referencing the CTE on both "
+                    + "sides of its JOIN is not supported yet: " + outer);
+        }
+        if (!baseIsCte && !joinedIsCte) {
+            throw new IllegalArgumentException(
+                    "WITH RECURSIVE's recursive branch must reference the CTE's own name '" + cteAlias + "': " + outer);
+        }
     }
 
     /**
@@ -936,7 +1133,7 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
                 groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns, List.of(),
-                groupingSets, groupingFunctions, null);
+                groupingSets, groupingFunctions, null, null);
     }
 
     private static JoinType joinType(Join join) {

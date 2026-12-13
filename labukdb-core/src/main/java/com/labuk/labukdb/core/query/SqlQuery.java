@@ -141,6 +141,19 @@ import java.util.List;
  *              {@code baseAlias.col} or the lateral subquery's own
  *              alias-qualified column), same convention {@code joins}
  *              already uses.
+ * @param recursiveCte {@code WITH RECURSIVE alias [(cols)] AS (anchor
+ *              UNION ALL recursive) SELECT ... FROM alias ...} -- see
+ *              {@link RecursiveCte}'s own javadoc. {@code null} for
+ *              every other query shape; mutually exclusive with {@code
+ *              joins}/{@code derivedFrom}/{@code lateralJoin}. When
+ *              non-null, {@code table}/{@code joins} are both
+ *              meaningless (always {@code null}/empty, same convention
+ *              {@code derivedFrom} already uses) and {@code baseAlias}
+ *              is the CTE's own name -- every other field here is this
+ *              <em>outer</em> query's own share, applied against the
+ *              CTE's fully-resolved (fixed-point) result exactly the way
+ *              a derived table's outer query already applies on top of
+ *              {@code derivedFrom}'s materialized result.
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
@@ -148,7 +161,7 @@ public record SqlQuery(String table, String baseAlias, List<String> columns, Pre
                         List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom,
                         List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
                         List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,
-                        LateralJoin lateralJoin) {
+                        LateralJoin lateralJoin, RecursiveCte recursiveCte) {
 
     /**
      * One step of a left-deep join chain: joins the table/alias
@@ -308,5 +321,81 @@ public record SqlQuery(String table, String baseAlias, List<String> columns, Pre
      */
     public record LateralJoin(String outerAlias, SqlQuery innerQuery,
                                List<JoinKeyPair> correlationKeys, boolean preserveOuterRows) {
+    }
+
+    /**
+     * {@code WITH RECURSIVE alias [(cols)] AS (anchor UNION ALL recursive)
+     * SELECT ... FROM alias ...} -- a genuine fixed-point iteration, not
+     * expressible as any existing {@code JoinStep}/{@code LateralJoin}
+     * shape: {@code core.cli.QueryCommand} evaluates {@code anchor} once,
+     * then repeatedly re-evaluates {@code recursiveQuery} against only the
+     * <em>previous iteration's new rows</em> (semi-naive evaluation --
+     * standard and efficient, avoids re-deriving the same rows every pass)
+     * until an iteration produces zero new rows (the fixed point) or a
+     * fixed safety cap is hit (a clear error, not an infinite loop, for a
+     * cyclic/non-terminating recursion).
+     *
+     * <b>Scope, stated plainly:</b> this is specifically "traverse a self-
+     * referencing hierarchy/graph table" -- the other classic recursive-CTE
+     * idiom, a counting sequence built from a computed increment like
+     * {@code n + 1 AS n}, needs a computed SELECT expression in the
+     * recursive branch to actually advance each iteration; without one, a
+     * self-reference-only branch (no {@code JOIN} against a real table)
+     * can only ever re-filter the same unchanging rows, which is useless,
+     * not merely limited -- so that idiom, and a {@code JOIN}-less
+     * recursive branch generally, are rejected at translation time rather
+     * than silently accepted into a pattern that can't terminate
+     * meaningfully.
+     * <ul>
+     *   <li>Exactly one {@code WithItem}, and it must be {@code RECURSIVE}
+     *       -- multiple CTEs, or a non-recursive {@code WITH}, are
+     *       rejected at translation time (a non-recursive {@code WITH} is
+     *       a separate, simpler feature this item doesn't attempt).</li>
+     *   <li>The CTE body must be exactly {@code anchor UNION ALL
+     *       recursive} -- two branches, {@code UNION ALL} only (plain
+     *       {@code UNION}'s per-iteration dedup would complicate the fixed
+     *       point and isn't attempted), no {@code INTERSECT}/{@code
+     *       EXCEPT}.</li>
+     *   <li>The anchor must not reference the CTE's own name -- an
+     *       ordinary single-table query with bare columns only, no
+     *       {@code JOIN}/{@code GROUP BY}/aggregate/window function/
+     *       computed expression.</li>
+     *   <li>The recursive branch references the CTE's own name exactly
+     *       once, as one side of exactly one equi-{@code JOIN} against a
+     *       real table (the hierarchy/graph-traversal shape) -- bare
+     *       columns only, same restrictions as the anchor (no {@code
+     *       GROUP BY}/aggregate/window function/computed expression/non-
+     *       equi residual condition).</li>
+     *   <li>The outer query ({@code SELECT ... FROM alias ...}) follows
+     *       the exact same bare-column, no-{@code JOIN} restriction a
+     *       derived table's outer query already uses -- {@code WHERE}/
+     *       {@code GROUP BY}/aggregates/{@code ORDER BY}/{@code LIMIT} are
+     *       all allowed on top of the fully-resolved CTE result.</li>
+     * </ul>
+     *
+     * @param cteAlias the CTE's own declared name -- what both the
+     *              recursive branch and the outer query reference as a
+     *              table name.
+     * @param outputColumns the CTE's own column names, in order -- the
+     *              explicit {@code alias(col1, col2, ...)} list if given,
+     *              else the anchor's own resolved column names. Every
+     *              frontier (including the anchor's own first one) is
+     *              renamed to exactly this list before being fed back into
+     *              the recursive branch or appended to the accumulated
+     *              result, so the recursive branch's own bare column
+     *              references always resolve against these names.
+     * @param anchorTableQuery an ordinary, already-translated single-table
+     *              {@link SqlQuery} (bare {@code columns()}, matching
+     *              {@code outputColumns} positionally).
+     * @param recursiveQuery an ordinary, already-translated join-shaped
+     *              {@link SqlQuery} -- one side is {@code cteAlias},
+     *              {@code columns()} alias-qualified, matching {@code
+     *              outputColumns} positionally. {@code core.cli.QueryCommand}
+     *              substitutes the current frontier for whichever side
+     *              names {@code cteAlias} -- it is never resolved against
+     *              the catalog.
+     */
+    public record RecursiveCte(String cteAlias, List<String> outputColumns,
+                                 SqlQuery anchorTableQuery, SqlQuery recursiveQuery) {
     }
 }
