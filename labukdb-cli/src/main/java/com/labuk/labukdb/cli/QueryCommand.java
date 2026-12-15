@@ -8,10 +8,12 @@ import com.labuk.labukdb.core.execution.CombinedQueryExecutor;
 import com.labuk.labukdb.core.execution.ComputedColumnOperator;
 import com.labuk.labukdb.core.execution.ComputedColumnSpec;
 import com.labuk.labukdb.core.execution.ComputedExpr;
+import com.labuk.labukdb.core.execution.DecodeThreadPool;
 import com.labuk.labukdb.core.execution.FileScan;
 import com.labuk.labukdb.core.execution.GroupingSpec;
 import com.labuk.labukdb.core.execution.HashJoinOperator;
 import com.labuk.labukdb.core.execution.JoinType;
+import com.labuk.labukdb.core.execution.ParallelFutures;
 import com.labuk.labukdb.core.execution.PredicateFilterOperator;
 import com.labuk.labukdb.core.execution.ResidualCondition;
 import com.labuk.labukdb.core.execution.RowDeduplicator;
@@ -66,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.stream.Collectors;
 
 /**
@@ -693,9 +696,11 @@ final class QueryCommand {
             return;
         }
 
-        VectorSchemaRoot current = new CombinedQueryExecutor().execute(execution.base().files(),
-                execution.base().columns(), List.of(), List.of(), List.of(), -1, allocator);
+        List<VectorSchemaRoot> materialized = materializeJoinTablesInParallel(execution, allocator);
+        VectorSchemaRoot current = null;
         try {
+            current = materialized.get(0);
+            materialized.set(0, null); // consumed -- the outer finally below closes it via `current` instead
             String currentAlias = query.baseAlias();
             long accumulatedBytes = execution.base().totalBytes();
             long accumulatedRows = execution.base().estimatedRowCount();
@@ -703,10 +708,10 @@ final class QueryCommand {
             for (int i = 0; i < execution.steps().size(); i++) {
                 JoinExecution.Step step = execution.steps().get(i);
                 SqlQuery.JoinStep sqlStep = query.joins().get(i);
+                VectorSchemaRoot newTableRoot = materialized.get(i + 1);
+                materialized.set(i + 1, null); // consumed regardless of what happens below
 
-                try (VectorSchemaRoot newTableRoot = new CombinedQueryExecutor().execute(step.table().files(),
-                        step.table().columns(), List.of(), List.of(), List.of(), -1, allocator)) {
-
+                try {
                     boolean buildFromLeft = step.type() == JoinType.INNER
                             && JoinCostModel.leftIsCheaperToBuild(accumulatedBytes, accumulatedRows,
                                     step.table().totalBytes(), step.table().estimatedRowCount());
@@ -720,6 +725,8 @@ final class QueryCommand {
                     currentAlias = null; // every later step's accumulated side is already alias-qualified
                     accumulatedBytes += step.table().totalBytes();
                     accumulatedRows = JoinCostModel.accumulateRowCount(accumulatedRows, step.table().estimatedRowCount());
+                } finally {
+                    newTableRoot.close();
                 }
             }
 
@@ -765,7 +772,14 @@ final class QueryCommand {
                 }
             }
         } finally {
-            current.close();
+            if (current != null) {
+                current.close();
+            }
+            for (VectorSchemaRoot leftover : materialized) {
+                if (leftover != null) {
+                    leftover.close();
+                }
+            }
         }
     }
 
@@ -917,9 +931,11 @@ final class QueryCommand {
             return Optional.empty();
         }
 
-        VectorSchemaRoot current = new CombinedQueryExecutor().execute(execution.base().files(),
-                execution.base().columns(), List.of(), List.of(), List.of(), -1, allocator);
+        List<VectorSchemaRoot> materialized = materializeJoinTablesInParallel(execution, allocator);
+        VectorSchemaRoot current = null;
         try {
+            current = materialized.get(0);
+            materialized.set(0, null); // consumed -- the outer finally below closes it via `current` instead
             String currentAlias = query.baseAlias();
             long accumulatedBytes = execution.base().totalBytes();
             long accumulatedRows = execution.base().estimatedRowCount();
@@ -927,10 +943,10 @@ final class QueryCommand {
             for (int i = 0; i < execution.steps().size(); i++) {
                 JoinExecution.Step step = execution.steps().get(i);
                 SqlQuery.JoinStep sqlStep = query.joins().get(i);
+                VectorSchemaRoot newTableRoot = materialized.get(i + 1);
+                materialized.set(i + 1, null); // consumed regardless of what happens below
 
-                try (VectorSchemaRoot newTableRoot = new CombinedQueryExecutor().execute(step.table().files(),
-                        step.table().columns(), List.of(), List.of(), List.of(), -1, allocator)) {
-
+                try {
                     boolean buildFromLeft = step.type() == JoinType.INNER
                             && JoinCostModel.leftIsCheaperToBuild(accumulatedBytes, accumulatedRows,
                                     step.table().totalBytes(), step.table().estimatedRowCount());
@@ -944,6 +960,8 @@ final class QueryCommand {
                     currentAlias = null;
                     accumulatedBytes += step.table().totalBytes();
                     accumulatedRows = JoinCostModel.accumulateRowCount(accumulatedRows, step.table().estimatedRowCount());
+                } finally {
+                    newTableRoot.close();
                 }
             }
 
@@ -983,7 +1001,48 @@ final class QueryCommand {
             if (current != null) {
                 current.close();
             }
+            for (VectorSchemaRoot leftover : materialized) {
+                if (leftover != null) {
+                    leftover.close();
+                }
+            }
         }
+    }
+
+    /**
+     * Status-table item #70 (Phase C step 2): every joined table's own
+     * scan is resolved completely independently of every other one (same
+     * observation {@link LogicalPlanExecutor}'s own javadoc already makes
+     * for why {@code resolveSide} can run per-table with no cross-table
+     * awareness) -- only the actual join <em>execution</em> depends on
+     * sequencing (each step needs the accumulated result of every prior
+     * one). So every table -- the base plus each step's own new table --
+     * is materialized concurrently on {@link DecodeThreadPool#get()} via
+     * {@link ParallelFutures}, in index order ({@code [0]} is the base,
+     * {@code [1..n]} are the steps in {@code execution.steps()} order),
+     * and the join chain afterward runs exactly as sequentially as
+     * before -- this item only moves <em>when</em> the decode work
+     * happens, not how the joins themselves execute. Shared by {@link
+     * #runSqlJoin} and {@link #materializeJoinForUnion} -- both ran the
+     * identical sequential-materialize-then-join loop before this.
+     *
+     * See {@link DecodeThreadPool}'s own javadoc for why a table-level
+     * task here never also triggers #42's file-level parallelism for its
+     * own table at the same time (it would risk a thread-starvation
+     * deadlock on the shared pool) -- {@code CombinedQueryExecutor}
+     * detects it's already running on one of this pool's own threads and
+     * falls back to decoding that table's files sequentially instead.
+     */
+    private static List<VectorSchemaRoot> materializeJoinTablesInParallel(JoinExecution execution, BufferAllocator allocator)
+            throws Exception {
+        List<Callable<VectorSchemaRoot>> tasks = new ArrayList<>(1 + execution.steps().size());
+        tasks.add(() -> new CombinedQueryExecutor().execute(execution.base().files(), execution.base().columns(),
+                List.of(), List.of(), List.of(), -1, allocator));
+        for (JoinExecution.Step step : execution.steps()) {
+            tasks.add(() -> new CombinedQueryExecutor().execute(step.table().files(), step.table().columns(),
+                    List.of(), List.of(), List.of(), -1, allocator));
+        }
+        return ParallelFutures.submitAllAndCollect(DecodeThreadPool.get(), tasks, VectorSchemaRoot::close);
     }
 
     /** An independent copy of {@code columnNames} from {@code source} -- see {@link #materializeJoinForUnion}'s own javadoc for why this can't be a zero-copy view there. */

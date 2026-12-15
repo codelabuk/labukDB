@@ -8,9 +8,7 @@ import org.apache.arrow.vector.util.VectorSchemaRootAppender;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
+import java.util.concurrent.Callable;
 
 /**
  * The "answer a query that can't be served file-by-file independently"
@@ -129,21 +127,23 @@ public final class CombinedQueryExecutor {
      * DecodeThreadPool#get()}, returning the results in the same order
      * {@code files} was given — callers rely on that order to keep output
      * row order deterministic (same order a sequential loop would have
-     * produced). A single file (or zero) skips the thread pool entirely —
-     * nothing to parallelize, and avoids submit/{@code Future} overhead on
-     * the common single-file case.
+     * produced). Error handling (safely closing whatever the other files
+     * already produced if one fails) is {@link ParallelFutures}'s job, not
+     * duplicated here.
      *
-     * On any file's decode failing, cancels every other still-pending
-     * future, closes every batch already produced (both the ones this
-     * method had already collected and any later one that happened to
-     * finish before its cancellation took effect), and rethrows the
-     * original {@link IOException} — never leaks a successfully-decoded
-     * later file's Arrow buffers just because an earlier file in the list
-     * failed.
+     * Skips the thread pool entirely — decodes sequentially instead — in
+     * two cases: a single file (or zero; nothing to parallelize, and it
+     * avoids submit/{@code Future} overhead on the common single-file
+     * case) or {@link DecodeThreadPool#isPoolThread()} being true (this
+     * call is already nested inside a #70 table-level task running on the
+     * pool's own thread — submitting more work to the same bounded pool
+     * and blocking on it from inside the pool is exactly the thread-
+     * starvation deadlock {@link DecodeThreadPool}'s own javadoc names;
+     * see that javadoc for the full reasoning).
      */
     private List<VectorSchemaRoot> decodeAllFiles(List<FileScan> files, List<String> projectedColumns,
                                                      BufferAllocator allocator) throws IOException {
-        if (files.size() <= 1) {
+        if (files.size() <= 1 || DecodeThreadPool.isPoolThread()) {
             List<VectorSchemaRoot> result = new ArrayList<>(files.size());
             for (FileScan file : files) {
                 result.add(parquetReader.read(file.dataFile(), allocator, projectedColumns,
@@ -152,59 +152,11 @@ public final class CombinedQueryExecutor {
             return result;
         }
 
-        ExecutorService pool = DecodeThreadPool.get();
-        List<Future<VectorSchemaRoot>> futures = new ArrayList<>(files.size());
+        List<Callable<VectorSchemaRoot>> tasks = new ArrayList<>(files.size());
         for (FileScan file : files) {
-            futures.add(pool.submit(() -> parquetReader.read(file.dataFile(), allocator, projectedColumns,
-                    file.residualPredicate(), file.partitionValues())));
+            tasks.add(() -> parquetReader.read(file.dataFile(), allocator, projectedColumns,
+                    file.residualPredicate(), file.partitionValues()));
         }
-
-        List<VectorSchemaRoot> decoded = new ArrayList<>(files.size());
-        try {
-            for (Future<VectorSchemaRoot> future : futures) {
-                decoded.add(future.get());
-            }
-            return decoded;
-        } catch (ExecutionException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            for (VectorSchemaRoot batch : decoded) {
-                batch.close();
-            }
-            closeWhateverTheRemainingFuturesProduced(futures, decoded.size());
-
-            Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
-            if (cause instanceof IOException io) {
-                throw io;
-            }
-            throw new IOException("Parallel file decode failed", cause);
-        }
-    }
-
-    /**
-     * {@code futures[alreadyCollected]} is the one whose {@code get()} just
-     * threw (so it produced no batch to close); every index after it is
-     * blocked on here too, even though this method is already failing —
-     * deliberately, not a {@code cancel()} fire-and-forget. {@link
-     * Future#cancel(boolean) cancel(false)} on a task that's already
-     * running returns {@code true} (cancellation is considered to have
-     * "succeeded") without actually stopping it, so treating a {@code
-     * true} result as "nothing left to clean up" would let that task keep
-     * running on {@link DecodeThreadPool}'s shared pool after this method
-     * returns — on Windows, concretely observed as a still-open file
-     * handle on the very table-scan file this query just finished
-     * "failing" on. Blocking here instead guarantees every task this
-     * method submitted has genuinely finished, one way or another, before
-     * it returns.
-     */
-    private static void closeWhateverTheRemainingFuturesProduced(List<Future<VectorSchemaRoot>> futures, int alreadyCollected) {
-        for (int i = alreadyCollected + 1; i < futures.size(); i++) {
-            try {
-                futures.get(i).get().close();
-            } catch (Exception ignored) {
-                // Already failed, or was interrupted while we waited for it -- nothing to close.
-            }
-        }
+        return ParallelFutures.submitAllAndCollect(DecodeThreadPool.get(), tasks, VectorSchemaRoot::close);
     }
 }
