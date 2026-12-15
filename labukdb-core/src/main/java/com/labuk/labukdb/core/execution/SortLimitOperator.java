@@ -9,8 +9,10 @@ import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.ValueVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
 
 /**
  * {@code ORDER BY} (one or more keys, independently ascending/descending)
@@ -60,13 +62,133 @@ public final class SortLimitOperator {
                 ascending.add(key.ascending());
             }
             CompositeKeyComparator combined = new CompositeKeyComparator(comparators, ascending);
-            // IndexSorter<ValueVector>.sort needs *a* vector argument matching the
-            // comparator's declared generic type, but the composite comparator
-            // ignores it — every sub-comparator is already attached to its own
-            // column's vector individually, which is what actually drives compare().
-            new IndexSorter<ValueVector>().sort(input.getVector(sortKeys.get(0).column()), indices, combined);
+
+            if (rowCount >= MIN_ROWS_FOR_PARALLEL_SORT && !DecodeThreadPool.isPoolThread()) {
+                sortIndicesParallel(indices, rowCount, combined);
+            } else {
+                // IndexSorter<ValueVector>.sort needs *a* vector argument matching the
+                // comparator's declared generic type, but the composite comparator
+                // ignores it — every sub-comparator is already attached to its own
+                // column's vector individually, which is what actually drives compare().
+                new IndexSorter<ValueVector>().sort(input.getVector(sortKeys.get(0).column()), indices, combined);
+            }
         }
         return indices;
+    }
+
+    private static final int MIN_ROWS_FOR_PARALLEL_SORT = 50_000;
+
+    /**
+     * Status-table item #71 (Phase C step 3): a real parallel merge sort,
+     * not a call into {@code arrow-algorithm}'s own (sequential) {@link
+     * IndexSorter} -- that class has no sub-range overload to parallelize
+     * underneath, so this sorts the permutation itself. Verified before
+     * relying on it from multiple threads at once: {@code
+     * VectorValueComparator.compare}/{@code compareNotNull} (decompiled
+     * from the resolved {@code arrow-algorithm} 16.1.0 jar) only ever
+     * reads the vectors {@link #attachedComparatorFor} already attached
+     * once, up front, before any sorting starts -- no field is written
+     * during a compare call, so concurrent reads from multiple threads
+     * against the same attached comparator are safe.
+     *
+     * Partitions {@code [0, rowCount)} into contiguous ranges (one per
+     * available processor, same convention {@code
+     * HashJoinOperator#buildIndex}/{@code AggregateOperator}'s own #71
+     * partitioning already use), sorts each range independently and in
+     * parallel on {@link DecodeThreadPool#get()} via a plain, un-boxed
+     * {@code int[]} merge sort (no {@code Integer[]}/boxed {@code
+     * Comparator} — avoiding a per-element box the same way every other
+     * fast path in this package already does), then merges the sorted
+     * ranges together sequentially via pairwise reduction. Below {@link
+     * #MIN_ROWS_FOR_PARALLEL_SORT} rows, or already running on one of
+     * {@link DecodeThreadPool}'s own worker threads (same nesting-
+     * deadlock concern named throughout #70/#71), the existing single-
+     * threaded {@link IndexSorter} call above is used unchanged.
+     */
+    private void sortIndicesParallel(IntVector indices, int rowCount, CompositeKeyComparator comparator) {
+        int[] array = new int[rowCount];
+        for (int i = 0; i < rowCount; i++) {
+            array[i] = indices.get(i);
+        }
+        int[] buffer = new int[rowCount];
+
+        int partitionCount = Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), rowCount / MIN_ROWS_FOR_PARALLEL_SORT));
+        int chunkSize = (rowCount + partitionCount - 1) / partitionCount;
+
+        List<int[]> chunkBounds = new ArrayList<>(partitionCount);
+        List<Callable<Void>> tasks = new ArrayList<>(partitionCount);
+        for (int p = 0; p < partitionCount; p++) {
+            int start = p * chunkSize;
+            int end = Math.min(rowCount, start + chunkSize);
+            if (start >= end) {
+                continue;
+            }
+            chunkBounds.add(new int[] {start, end});
+            tasks.add(() -> {
+                mergeSortRange(array, buffer, start, end, comparator);
+                return null;
+            });
+        }
+
+        try {
+            ParallelFutures.submitAllAndCollect(DecodeThreadPool.get(), tasks, r -> { });
+        } catch (IOException e) {
+            // Pure in-memory computation over an already-attached, read-
+            // only comparator -- this should never actually happen, but
+            // the checked signature ParallelFutures shares with its I/O-
+            // bound callers (#42/#70) still has to be handled here too.
+            throw new RuntimeException("Parallel sort partition failed", e);
+        }
+
+        // Pairwise-merge the sorted chunks together until one remains --
+        // each merge step halves the chunk count, same total work as one
+        // flat N-way merge but reusing the same two-way merge() below.
+        while (chunkBounds.size() > 1) {
+            List<int[]> merged = new ArrayList<>((chunkBounds.size() + 1) / 2);
+            for (int i = 0; i < chunkBounds.size(); i += 2) {
+                if (i + 1 < chunkBounds.size()) {
+                    int start = chunkBounds.get(i)[0];
+                    int mid = chunkBounds.get(i + 1)[0];
+                    int end = chunkBounds.get(i + 1)[1];
+                    merge(array, buffer, start, mid, end, comparator);
+                    merged.add(new int[] {start, end});
+                } else {
+                    merged.add(chunkBounds.get(i));
+                }
+            }
+            chunkBounds = merged;
+        }
+
+        for (int i = 0; i < rowCount; i++) {
+            indices.set(i, array[i]);
+        }
+    }
+
+    /** Sequential merge sort over {@code array[from, to)} -- the base case each parallel partition in {@link #sortIndicesParallel} runs. */
+    private static void mergeSortRange(int[] array, int[] buffer, int from, int to, CompositeKeyComparator comparator) {
+        if (to - from <= 1) {
+            return;
+        }
+        int mid = from + (to - from) / 2;
+        mergeSortRange(array, buffer, from, mid, comparator);
+        mergeSortRange(array, buffer, mid, to, comparator);
+        merge(array, buffer, from, mid, to, comparator);
+    }
+
+    private static void merge(int[] array, int[] buffer, int from, int mid, int to, CompositeKeyComparator comparator) {
+        int i = from;
+        int j = mid;
+        int k = from;
+        while (i < mid && j < to) {
+            buffer[k++] = comparator.compareNotNull(array[i], array[j]) <= 0 ? array[i++] : array[j++];
+        }
+        while (i < mid) {
+            buffer[k++] = array[i++];
+        }
+        while (j < to) {
+            buffer[k++] = array[j++];
+        }
+        System.arraycopy(buffer, from, array, from, to - from);
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

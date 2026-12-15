@@ -505,6 +505,31 @@ public final class HashJoinOperator {
         return new CompositeVarCharKey(vectors, rows, 0L);
     }
 
+    /**
+     * Status-table item #71 (Phase C step 3): a partitioned, parallel
+     * build was attempted here and measured directly (see {@code
+     * OperatorParallelismStressHarness}) before being reverted. The
+     * per-row build loop itself (null-check, encode, {@code
+     * computeIfAbsent}+{@code add}) is cheap enough that there's no real
+     * per-row work to amortize across threads, and merging N partitions'
+     * independent maps back into one costs roughly one hashmap operation
+     * per <em>distinct key across the whole build side</em> -- for a
+     * build side with mostly-unique keys (the common case: joining on a
+     * primary key), that merge pass costs about as much as a second full
+     * sequential build, which is exactly what parallelizing the first
+     * build was supposed to avoid paying twice. Measured on this machine,
+     * 1,000,000 build rows with unique keys: 0.61x (a regression, not a
+     * win). A correct parallel hash join partitions build <em>and</em>
+     * probe rows by {@code hash(key) % partitionCount} up front so each
+     * partition's keys are disjoint by construction (no re-hash-everything
+     * merge needed) -- a bigger restructuring of this operator's probe
+     * loop too, not just its build loop, and out of scope for what this
+     * item's budget covers. Named here, not silently dropped: #71's other
+     * two pieces ({@code AggregateOperator}'s partial-aggregate-then-merge,
+     * {@code SortLimitOperator}'s parallel merge sort) both measured real
+     * wins and are in place; this one piece is reverted to its original,
+     * unchanged sequential form above.
+     */
     private Field renamed(Field field, String alias) {
         return new Field(alias + "." + field.getName(), field.getFieldType(), field.getChildren());
     }

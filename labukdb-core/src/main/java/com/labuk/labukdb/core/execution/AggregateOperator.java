@@ -19,11 +19,13 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.arrow.vector.util.VectorSchemaRootAppender;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 
 /**
  * {@code GROUP BY} + {@code SUM}/{@code COUNT}/{@code MIN}/{@code MAX}/
@@ -251,43 +253,64 @@ public final class AggregateOperator {
      * sentinel for null, so null-keyed rows are tracked in one separate
      * accumulator instead, bypassing {@code keyToSlot} entirely.
      */
+    static final int MIN_ROWS_FOR_PARALLEL_AGGREGATE = 50_000;
+
+    /** One partition's own partial groups plus its own null-group accumulators (if it saw any null-keyed row) -- see {@link #computeSingleColumnPartials} for how these merge. */
+    record SingleColumnPartial(Map<Long, Map<AggregateSpec, Accumulator>> groups,
+                                         Map<AggregateSpec, Accumulator> nullGroup) {}
+
+    /**
+     * Status-table item #71 (Phase C step 3): scoped to this one fast
+     * path only (single long-encodable {@code GROUP BY} column) -- the
+     * common case, and the one whose per-partition state (a key-to-
+     * accumulators map plus a separate null-group) is simple and uniform
+     * enough to partition and merge cleanly. The boxed, multi-column
+     * composite, and VARCHAR composite {@code GROUP BY} paths each track
+     * additional per-slot "representative value" state in a shape that's
+     * specific to that path, so generalizing this same partition-then-
+     * merge approach to all four would cost meaningfully more change
+     * surface for less common cases -- a named scope boundary, not a
+     * silently dropped one, same precedent as #49/#50's own scope
+     * decisions; revisit if one of those paths shows up as a real
+     * bottleneck.
+     *
+     * Below {@link #MIN_ROWS_FOR_PARALLEL_AGGREGATE} total rows, or
+     * already running on one of {@link DecodeThreadPool}'s own worker
+     * threads (same nesting-deadlock concern #70/#71's {@code
+     * HashJoinOperator} counterpart already names), scans every batch on
+     * the calling thread exactly as before this item. Otherwise splits
+     * each batch's own row range into contiguous partitions (one per
+     * available processor), computes one independent partial result per
+     * partition in parallel on {@link DecodeThreadPool#get()} -- each
+     * partition's own key-to-accumulator map and null-group accumulator,
+     * completely independent of every other partition's -- then merges
+     * every partition's accumulators into one final result sequentially,
+     * via {@link Accumulator#mergeFrom}. {@code SUM}/{@code COUNT} merge
+     * by addition, {@code MIN}/{@code MAX} by taking the min/max of the
+     * partial mins/maxes, and {@code AVG} is still derived from the
+     * merged sum/count at read time -- the same per-spec logic {@link
+     * Accumulator#accept} already encodes, just applied partition-to-
+     * partition instead of row-to-accumulator.
+     */
     private VectorSchemaRoot aggregateSingleColumnFast(
             List<VectorSchemaRoot> inputBatches, String groupByColumn,
             List<AggregateSpec> aggregates, BufferAllocator allocator) {
 
-        Map<Long, Integer> keyToSlot = new LinkedHashMap<>();
-        List<Map<AggregateSpec, Accumulator>> accumulatorsBySlot = new ArrayList<>();
-        Map<AggregateSpec, Accumulator> nullGroup = null;
-        boolean sawNullGroup = false;
+        List<SingleColumnPartial> partials = computeSingleColumnPartials(inputBatches, groupByColumn, aggregates);
 
-        for (VectorSchemaRoot batch : inputBatches) {
-            FieldVector groupVector = batch.getVector(groupByColumn);
-            List<FieldVector> aggVectors = aggregates.stream().map(spec -> batch.getVector(spec.column())).toList();
-
-            for (int row = 0; row < batch.getRowCount(); row++) {
-                Map<AggregateSpec, Accumulator> accumulators;
-                if (groupVector.isNull(row)) {
-                    if (!sawNullGroup) {
-                        nullGroup = newAccumulators(aggregates);
-                        sawNullGroup = true;
-                    }
-                    accumulators = nullGroup;
-                } else {
-                    long key = LongEncoding.encodeLong(groupVector, row);
-                    Integer slot = keyToSlot.get(key);
-                    if (slot == null) {
-                        slot = accumulatorsBySlot.size();
-                        keyToSlot.put(key, slot);
-                        accumulatorsBySlot.add(newAccumulators(aggregates));
-                    }
-                    accumulators = accumulatorsBySlot.get(slot);
+        Map<Long, Map<AggregateSpec, Accumulator>> mergedGroups = new LinkedHashMap<>();
+        Map<AggregateSpec, Accumulator> mergedNullGroup = null;
+        for (SingleColumnPartial partial : partials) {
+            for (Map.Entry<Long, Map<AggregateSpec, Accumulator>> entry : partial.groups().entrySet()) {
+                Map<AggregateSpec, Accumulator> target =
+                        mergedGroups.computeIfAbsent(entry.getKey(), k -> newAccumulators(aggregates));
+                mergeAccumulators(target, entry.getValue(), aggregates);
+            }
+            if (partial.nullGroup() != null) {
+                if (mergedNullGroup == null) {
+                    mergedNullGroup = newAccumulators(aggregates);
                 }
-
-                for (int i = 0; i < aggregates.size(); i++) {
-                    AggregateSpec spec = aggregates.get(i);
-                    Object value = getValue(aggVectors.get(i), row);
-                    accumulators.get(spec).accept(value);
-                }
+                mergeAccumulators(mergedNullGroup, partial.nullGroup(), aggregates);
             }
         }
 
@@ -301,18 +324,93 @@ public final class AggregateOperator {
         result.allocateNew();
 
         int row = 0;
-        for (Map.Entry<Long, Integer> entry : keyToSlot.entrySet()) {
+        for (Map.Entry<Long, Map<AggregateSpec, Accumulator>> entry : mergedGroups.entrySet()) {
             LongEncoding.setLongKey(result.getVector(0), row, representativeGroupVector, entry.getKey());
-            writeAccumulators(result, row, 1, accumulatorsBySlot.get(entry.getValue()), aggregates);
+            writeAccumulators(result, row, 1, entry.getValue(), aggregates);
             row++;
         }
-        if (sawNullGroup) {
+        if (mergedNullGroup != null) {
             result.getVector(0).setNull(row);
-            writeAccumulators(result, row, 1, nullGroup, aggregates);
+            writeAccumulators(result, row, 1, mergedNullGroup, aggregates);
             row++;
         }
         result.setRowCount(row);
         return result;
+    }
+
+    List<SingleColumnPartial> computeSingleColumnPartials(
+            List<VectorSchemaRoot> inputBatches, String groupByColumn, List<AggregateSpec> aggregates) {
+
+        long totalRows = inputBatches.stream().mapToLong(VectorSchemaRoot::getRowCount).sum();
+        if (totalRows < MIN_ROWS_FOR_PARALLEL_AGGREGATE || DecodeThreadPool.isPoolThread()) {
+            List<SingleColumnPartial> result = new ArrayList<>(inputBatches.size());
+            for (VectorSchemaRoot batch : inputBatches) {
+                result.add(singleColumnPartialOverRange(batch, 0, batch.getRowCount(), groupByColumn, aggregates));
+            }
+            return result;
+        }
+
+        int processors = Runtime.getRuntime().availableProcessors();
+        List<Callable<SingleColumnPartial>> tasks = new ArrayList<>();
+        for (VectorSchemaRoot batch : inputBatches) {
+            int rowCount = batch.getRowCount();
+            int partitionCount = Math.max(1, Math.min(processors, rowCount / MIN_ROWS_FOR_PARALLEL_AGGREGATE));
+            int chunkSize = (rowCount + partitionCount - 1) / partitionCount;
+            for (int p = 0; p < partitionCount; p++) {
+                int start = p * chunkSize;
+                int end = Math.min(rowCount, start + chunkSize);
+                if (start >= end) {
+                    continue;
+                }
+                tasks.add(() -> singleColumnPartialOverRange(batch, start, end, groupByColumn, aggregates));
+            }
+        }
+        try {
+            return ParallelFutures.submitAllAndCollect(DecodeThreadPool.get(), tasks, r -> { });
+        } catch (IOException e) {
+            // Pure in-memory computation over already-decoded vectors --
+            // this should never actually happen, but the checked
+            // signature ParallelFutures shares with its I/O-bound callers
+            // (#42/#70) still has to be handled here too.
+            throw new RuntimeException("Parallel partial-aggregate partition failed", e);
+        }
+    }
+
+    SingleColumnPartial singleColumnPartialOverRange(
+            VectorSchemaRoot batch, int start, int end, String groupByColumn, List<AggregateSpec> aggregates) {
+
+        FieldVector groupVector = batch.getVector(groupByColumn);
+        List<FieldVector> aggVectors = aggregates.stream().map(spec -> batch.getVector(spec.column())).toList();
+
+        Map<Long, Map<AggregateSpec, Accumulator>> groups = new LinkedHashMap<>();
+        Map<AggregateSpec, Accumulator> nullGroup = null;
+
+        for (int row = start; row < end; row++) {
+            Map<AggregateSpec, Accumulator> accumulators;
+            if (groupVector.isNull(row)) {
+                if (nullGroup == null) {
+                    nullGroup = newAccumulators(aggregates);
+                }
+                accumulators = nullGroup;
+            } else {
+                long key = LongEncoding.encodeLong(groupVector, row);
+                accumulators = groups.computeIfAbsent(key, k -> newAccumulators(aggregates));
+            }
+
+            for (int i = 0; i < aggregates.size(); i++) {
+                AggregateSpec spec = aggregates.get(i);
+                Object value = getValue(aggVectors.get(i), row);
+                accumulators.get(spec).accept(value);
+            }
+        }
+        return new SingleColumnPartial(groups, nullGroup);
+    }
+
+    private static void mergeAccumulators(Map<AggregateSpec, Accumulator> target,
+                                           Map<AggregateSpec, Accumulator> source, List<AggregateSpec> aggregates) {
+        for (AggregateSpec spec : aggregates) {
+            target.get(spec).mergeFrom(source.get(spec));
+        }
     }
 
     /**
@@ -617,6 +715,35 @@ public final class AggregateOperator {
                 case MIN -> min;
                 case MAX -> max;
             };
+        }
+
+        /**
+         * Folds another partition's own accumulator for the same {@code
+         * AggregateSpec} into this one -- {@link #aggregateSingleColumnFast}'s
+         * parallel partial-aggregate step. {@code sum}/{@code count} merge
+         * by addition (so {@code AVG}, derived from both at {@link #result}
+         * time, comes out correct without needing its own merge rule);
+         * {@code min}/{@code max} merge by taking the min/max of the two
+         * partitions' own min/max -- correct because a partition's minimum
+         * is never smaller than the true overall minimum could be ruled out
+         * by, and likewise for maximum. A partition that saw zero rows for
+         * this group (its own {@code count == 0}) contributes nothing --
+         * {@code min == null}/{@code max == null} at that point, so there's
+         * nothing valid to compare against this accumulator's own value.
+         */
+        @SuppressWarnings("unchecked")
+        void mergeFrom(Accumulator other) {
+            if (other.count == 0) {
+                return;
+            }
+            sum += other.sum;
+            count += other.count;
+            if (min == null || (other.min != null && ((Comparable<Object>) other.min).compareTo(min) < 0)) {
+                min = other.min;
+            }
+            if (max == null || (other.max != null && ((Comparable<Object>) other.max).compareTo(max) > 0)) {
+                max = other.max;
+            }
         }
     }
 }
