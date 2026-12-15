@@ -31,8 +31,10 @@ import com.labuk.labukdb.core.logical.LogicalPlanBuilder;
 import com.labuk.labukdb.core.logical.LogicalPlanExecutor;
 import com.labuk.labukdb.core.logical.JoinCostModel;
 import com.labuk.labukdb.core.logical.JoinExecution;
+import com.labuk.labukdb.core.logical.JoinOrderPlanner;
 import com.labuk.labukdb.core.logical.ResolvedScan;
 import com.labuk.labukdb.core.logical.RuleBasedOptimizer;
+import com.labuk.labukdb.core.logical.TableScan;
 import com.labuk.labukdb.core.planner.ComparisonOp;
 import com.labuk.labukdb.core.planner.NormalizedScanPlan;
 import com.labuk.labukdb.core.planner.PartitionValueSubstituter;
@@ -179,6 +181,9 @@ final class QueryCommand {
                 return;
             }
             SqlQuery query = resolvedQuery.get();
+            if (!query.joins().isEmpty()) {
+                query = reorderJoinsForCost(query, catalog, parsed);
+            }
             LogicalPlan plan = RuleBasedOptimizer.DEFAULT.optimize(LogicalPlanBuilder.build(query));
 
             if (!query.joins().isEmpty()) {
@@ -286,6 +291,52 @@ final class QueryCommand {
                     tableRoot.toString(), "Iceberg snapshot");
         }
         return new ResolvedTable(new DeltaTableFormat(tableRoot), tableRoot, tableRoot.toString(), "version");
+    }
+
+    /**
+     * Status-table item #54: reorders {@code query.joins()} for cost
+     * before the {@link LogicalPlan} is built, when every step is a plain
+     * {@link JoinType#INNER} join -- see {@link JoinOrderPlanner}'s own
+     * javadoc for the exact scope and heuristic. Any non-INNER step
+     * anywhere in the chain (or fewer than two joins, nothing to reorder)
+     * leaves {@code query} completely unchanged.
+     *
+     * Resolves every table's size (independently, same {@link
+     * LogicalPlanExecutor#resolve} a bare single-table query already
+     * uses) purely to decide the order -- each table then gets resolved
+     * a <em>second</em> time, in the chosen order, by {@link #runSqlJoin}/
+     * {@link #materializeJoinForUnion} itself. A real extra cost (one more
+     * file-listing/stats pass per table), not hidden: worth it because
+     * that pass only lists/prunes files, it never decodes a single row.
+     */
+    private static SqlQuery reorderJoinsForCost(SqlQuery query, TableCatalog catalog, CliArgs parsed) throws Exception {
+        if (query.joins().size() < 2 || query.joins().stream().anyMatch(step -> step.type() != JoinType.INNER)) {
+            return query;
+        }
+
+        Map<String, JoinOrderPlanner.SizeEstimate> estimates = new LinkedHashMap<>();
+        estimates.put(query.baseAlias(), estimateTableSize(query.table(), query.predicate(), catalog, parsed));
+        for (SqlQuery.JoinStep step : query.joins()) {
+            estimates.put(step.rightAlias(), estimateTableSize(step.rightTable(), step.rightPredicate(), catalog, parsed));
+        }
+
+        List<SqlQuery.JoinStep> reordered = JoinOrderPlanner.reorder(query.baseAlias(), query.joins(), estimates);
+        return withJoins(query, reordered);
+    }
+
+    private static JoinOrderPlanner.SizeEstimate estimateTableSize(String tableName, Predicate predicate,
+                                                                      TableCatalog catalog, CliArgs parsed) throws Exception {
+        ResolvedTable resolvedTable = resolveTableFormat(tableName, catalog);
+        ResolvedScan resolved = new LogicalPlanExecutor().resolve(new TableScan(tableName, predicate, List.of()),
+                resolvedTable.format(), resolvedTable.dataFileRoot(), parsed.version, parsed.asOf);
+        return new JoinOrderPlanner.SizeEstimate(resolved.estimatedRowCount(), resolved.totalBytes());
+    }
+
+    private static SqlQuery withJoins(SqlQuery query, List<SqlQuery.JoinStep> newJoins) {
+        return new SqlQuery(query.table(), query.baseAlias(), query.columns(), query.predicate(),
+                query.groupByColumns(), query.aggregates(), query.orderBy(), query.limit(), newJoins,
+                query.scalarSubqueries(), query.derivedFrom(), query.computedColumns(), query.windowFunctions(),
+                query.groupingSets(), query.groupingFunctions(), query.lateralJoin(), query.recursiveCte());
     }
 
     /**
@@ -816,6 +867,9 @@ final class QueryCommand {
         if (!query.windowFunctions().isEmpty()) {
             throw new IllegalArgumentException("A window function inside a UNION branch or a "
                     + "derived table's inner query is not supported yet: " + query.table());
+        }
+        if (!query.joins().isEmpty()) {
+            query = reorderJoinsForCost(query, catalog, parsed);
         }
         LogicalPlan plan = RuleBasedOptimizer.DEFAULT.optimize(LogicalPlanBuilder.build(query));
 
