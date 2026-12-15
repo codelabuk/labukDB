@@ -84,7 +84,7 @@ public final class ComputedColumnOperator {
         }
     }
 
-    /** {@code null} propagates through any operation -- either operand {@code null} makes the whole (sub)expression {@code null}, standard SQL arithmetic-with-NULL semantics. */
+    /** {@code null} propagates through any operation -- either operand {@code null} (or any UDF argument) makes the whole (sub)expression {@code null}, standard SQL arithmetic-with-NULL semantics. */
     private Double evaluate(ComputedExpr expr, VectorSchemaRoot source, int row) {
         if (expr instanceof ComputedExpr.NumberLiteral literal) {
             return literal.value();
@@ -95,6 +95,17 @@ public final class ComputedColumnOperator {
                 return null;
             }
             return readAsDouble(vector, row);
+        }
+        if (expr instanceof ComputedExpr.FunctionCall call) {
+            double[] args = new double[call.args().size()];
+            for (int i = 0; i < args.length; i++) {
+                Double arg = evaluate(call.args().get(i), source, row);
+                if (arg == null) {
+                    return null;
+                }
+                args[i] = arg;
+            }
+            return UdfRegistry.call(call.name(), args);
         }
         ComputedExpr.BinaryOp binary = (ComputedExpr.BinaryOp) expr;
         Double left = evaluate(binary.left(), source, row);
@@ -140,6 +151,10 @@ public final class ComputedColumnOperator {
         } else if (expr instanceof ComputedExpr.BinaryOp binary) {
             collectColumns(binary.left(), out);
             collectColumns(binary.right(), out);
+        } else if (expr instanceof ComputedExpr.FunctionCall call) {
+            for (ComputedExpr arg : call.args()) {
+                collectColumns(arg, out);
+            }
         }
     }
 }

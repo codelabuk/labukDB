@@ -8,6 +8,7 @@ import com.labuk.labukdb.core.execution.ComputedExpr;
 import com.labuk.labukdb.core.execution.GroupingSpec;
 import com.labuk.labukdb.core.execution.JoinType;
 import com.labuk.labukdb.core.execution.SortKey;
+import com.labuk.labukdb.core.execution.UdfRegistry;
 import com.labuk.labukdb.core.execution.WindowFunction;
 import com.labuk.labukdb.core.execution.WindowFunctionSpec;
 import com.labuk.labukdb.core.planner.ComparisonOp;
@@ -623,6 +624,8 @@ public final class SqlQueryTranslator {
                 GroupingSpec groupingSpec = toGroupingSpec(function, item, null);
                 if (groupingSpec != null) {
                     groupingFunctions.add(groupingSpec);
+                } else if (UdfRegistry.isRegistered(function.getName())) {
+                    computedColumns.add(toComputedColumnSpec(function, item, null));
                 } else {
                     aggregates.add(toAggregateSpec(function, item));
                 }
@@ -630,7 +633,7 @@ public final class SqlQueryTranslator {
                 computedColumns.add(toComputedColumnSpec(expr, item, null));
             } else {
                 throw new IllegalArgumentException("Unsupported SELECT item (only plain columns, aggregate "
-                        + "functions, window functions, and computed arithmetic expressions are supported): " + expr);
+                        + "functions, window functions, and computed arithmetic/UDF expressions are supported): " + expr);
             }
         }
         if (!computedColumns.isEmpty() && !aggregates.isEmpty()) {
@@ -758,8 +761,28 @@ public final class SqlQueryTranslator {
             return new ComputedExpr.BinaryOp(toComputedExpr(division.getLeftExpression(), allAliases),
                     ArithmeticOp.DIVIDE, toComputedExpr(division.getRightExpression(), allAliases));
         }
+        if (expr instanceof Function function) {
+            if (!UdfRegistry.isRegistered(function.getName())) {
+                throw new IllegalArgumentException("Unknown function '" + function.getName() + "' inside a "
+                        + "computed SELECT expression -- register it via UdfRegistry.register(...) first: " + expr);
+            }
+            ExpressionList<?> params = function.getParameters();
+            int actualArity = params == null ? 0 : params.size();
+            int expectedArity = UdfRegistry.arityOf(function.getName());
+            if (actualArity != expectedArity) {
+                throw new IllegalArgumentException("Function '" + function.getName() + "' expects " + expectedArity
+                        + " argument(s), got " + actualArity + ": " + expr);
+            }
+            List<ComputedExpr> args = new ArrayList<>();
+            if (params != null) {
+                for (Object param : params) {
+                    args.add(toComputedExpr((Expression) param, allAliases));
+                }
+            }
+            return new ComputedExpr.FunctionCall(function.getName().toUpperCase(), args);
+        }
         throw new IllegalArgumentException("Computed SELECT expressions only support +, -, *, / over plain "
-                + "columns and numeric literals: " + expr);
+                + "columns, numeric literals, and registered UDF calls: " + expr);
     }
 
     /**
@@ -1014,6 +1037,8 @@ public final class SqlQueryTranslator {
                 GroupingSpec groupingSpec = toGroupingSpec(function, item, allAliases);
                 if (groupingSpec != null) {
                     groupingFunctions.add(groupingSpec);
+                } else if (UdfRegistry.isRegistered(function.getName())) {
+                    computedColumns.add(toComputedColumnSpec(function, item, allAliases));
                 } else {
                     aggregates.add(toJoinAggregateSpec(function, item, allAliases));
                 }
@@ -1021,7 +1046,7 @@ public final class SqlQueryTranslator {
                 computedColumns.add(toComputedColumnSpec(expr, item, allAliases));
             } else {
                 throw new IllegalArgumentException("Unsupported SELECT item (only plain columns, aggregate "
-                        + "functions, and computed arithmetic expressions are supported): " + expr);
+                        + "functions, and computed arithmetic/UDF expressions are supported): " + expr);
             }
         }
         if (!computedColumns.isEmpty() && !aggregates.isEmpty()) {
@@ -1321,7 +1346,7 @@ public final class SqlQueryTranslator {
             aggFunction = AggregateFunction.valueOf(function.getName().toUpperCase());
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Unsupported aggregate function '" + function.getName()
-                    + "' -- supported: SUM, COUNT, MIN, MAX, AVG");
+                    + "' -- supported: SUM, COUNT, MIN, MAX, AVG (or register it as a UDF via UdfRegistry.register(...))");
         }
         ExpressionList<?> params = function.getParameters();
         if (function.isAllColumns() || (params != null && params.size() == 1 && params.get(0) instanceof AllColumns)) {
@@ -1862,7 +1887,7 @@ public final class SqlQueryTranslator {
             aggFunction = AggregateFunction.valueOf(function.getName().toUpperCase());
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Unsupported aggregate function '" + function.getName()
-                    + "' -- supported: SUM, COUNT, MIN, MAX, AVG");
+                    + "' -- supported: SUM, COUNT, MIN, MAX, AVG (or register it as a UDF via UdfRegistry.register(...))");
         }
         ExpressionList<?> params = function.getParameters();
         // COUNT(*) does not set Function.isAllColumns() in this jsqlparser version/grammar
