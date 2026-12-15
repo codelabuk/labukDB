@@ -55,11 +55,13 @@ class ParquetToArrowReaderTest {
     @BeforeEach
     void setUp() {
         allocator = new RootAllocator(Long.MAX_VALUE);
+        DecodedBatchCache.get().clear(); // #47: isolate this class's hit/miss counts from whatever else ran in this JVM
     }
 
     @AfterEach
     void tearDown() {
         allocator.close();
+        DecodedBatchCache.get().clear();
     }
 
     private File writeSampleFile(Path tempDir) throws Exception {
@@ -155,6 +157,65 @@ class ParquetToArrowReaderTest {
             for (int i = 0; i < root.getRowCount(); i++) {
                 assertEquals("eu", new String(regionVector.get(i)),
                         "partition column must be the same constant on every row");
+            }
+        }
+    }
+
+    /**
+     * Status-table item #47: the same file, read twice with the identical
+     * projection/predicate, now goes through {@link DecodedBatchCache} --
+     * this proves the second read is both a real cache hit (observable via
+     * the hit counter) AND still returns correct data, and that closing
+     * the first read's root doesn't disturb the second's.
+     */
+    @Test
+    void readingTheSameFileTwice_withSamePredicate_hitsTheCacheAndStaysCorrect(@TempDir Path tempDir) throws Exception {
+        File file = writeSampleFile(tempDir);
+        Predicate predicate = Predicate.compare("amount", ComparisonOp.GT, 15L);
+        long missesBefore = DecodedBatchCache.get().missCount();
+        long hitsBefore = DecodedBatchCache.get().hitCount();
+
+        try (VectorSchemaRoot first = new ParquetToArrowReader().read(file, allocator, null, predicate)) {
+            assertEquals(4, first.getRowCount());
+        }
+
+        try (VectorSchemaRoot second = new ParquetToArrowReader().read(file, allocator, null, predicate)) {
+            assertEquals(4, second.getRowCount());
+            BigIntVector amounts = (BigIntVector) second.getVector("amount");
+            for (int i = 0; i < second.getRowCount(); i++) {
+                assertTrue(amounts.get(i) > 15);
+            }
+        }
+
+        assertEquals(missesBefore + 1, DecodedBatchCache.get().missCount(), "only the first read should have decoded from disk");
+        assertEquals(hitsBefore + 1, DecodedBatchCache.get().hitCount(), "the second read must have been a real cache hit");
+    }
+
+    /**
+     * The regression this item's own design had to guard against: {@link
+     * Predicate} has no value-based {@code equals}, so the cache key
+     * canonicalizes it to a string instead (see {@code DecodedBatchCache}'s
+     * own javadoc). If that canonicalization were ever broken or removed,
+     * this test would start returning the FIRST predicate's row count for
+     * the SECOND, different predicate -- a silent wrong-answer bug, not a
+     * crash, which is exactly why it's worth asserting explicitly here and
+     * not just trusting the unit-level cache test.
+     */
+    @Test
+    void readingTheSameFileTwice_withDifferentPredicate_returnsDifferentCorrectResults(@TempDir Path tempDir) throws Exception {
+        File file = writeSampleFile(tempDir);
+
+        try (VectorSchemaRoot narrow = new ParquetToArrowReader().read(
+                file, allocator, null, Predicate.compare("amount", ComparisonOp.GT, 15L))) {
+            assertEquals(4, narrow.getRowCount(), "amount > 15 out of 0..19 should leave {16,17,18,19}");
+        }
+
+        try (VectorSchemaRoot wide = new ParquetToArrowReader().read(
+                file, allocator, null, Predicate.compare("amount", ComparisonOp.GT, 5L))) {
+            assertEquals(14, wide.getRowCount(), "amount > 5 out of 0..19 should leave 14 rows, not the other predicate's 4");
+            BigIntVector amounts = (BigIntVector) wide.getVector("amount");
+            for (int i = 0; i < wide.getRowCount(); i++) {
+                assertTrue(amounts.get(i) > 5);
             }
         }
     }

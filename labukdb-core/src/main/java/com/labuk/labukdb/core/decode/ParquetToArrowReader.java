@@ -102,7 +102,15 @@ public final class ParquetToArrowReader {
 
     public VectorSchemaRoot read(File parquetFile, BufferAllocator allocator, List<String> projectedColumns,
                                   Predicate residualPredicate, Map<String, String> partitionValues) throws IOException {
-        return read(ParquetInputFiles.local(parquetFile), allocator, projectedColumns, residualPredicate, partitionValues);
+        // Status-table item #47: every local read funnels through here
+        // (directly, or via the TableLocation overload's local branch
+        // below), so this is the one place that needs wrapping to cover
+        // both -- see DecodedBatchCache's own javadoc for why a cache hit
+        // returns a copy rather than the cached instance itself.
+        DecodedBatchCache.CacheKey key = DecodedBatchCache.CacheKey.of(
+                parquetFile.getAbsolutePath(), projectedColumns, residualPredicate, partitionValues);
+        return DecodedBatchCache.get().getOrDecode(key, allocator, () ->
+                read(ParquetInputFiles.local(parquetFile), allocator, projectedColumns, residualPredicate, partitionValues));
     }
 
     // --- TableLocation-based: dispatches local vs. remote, the entry point LabukDbFlightProducer uses ---
@@ -126,8 +134,14 @@ public final class ParquetToArrowReader {
     public VectorSchemaRoot read(TableLocation dataFile, BufferAllocator allocator, List<String> projectedColumns,
                                   Predicate residualPredicate, Map<String, String> partitionValues) throws IOException {
         if (dataFile.isRemote()) {
-            return read(ParquetInputFiles.remote(dataFile.hadoopPath(), dataFile.hadoopConf()),
-                    allocator, projectedColumns, residualPredicate, partitionValues);
+            // Same cache, same reasoning as the local File overload above --
+            // raw() is this location's own stable identity, same rule
+            // TableCache.key's remote branch already uses.
+            DecodedBatchCache.CacheKey key = DecodedBatchCache.CacheKey.of(
+                    dataFile.raw(), projectedColumns, residualPredicate, partitionValues);
+            return DecodedBatchCache.get().getOrDecode(key, allocator, () ->
+                    read(ParquetInputFiles.remote(dataFile.hadoopPath(), dataFile.hadoopConf()),
+                            allocator, projectedColumns, residualPredicate, partitionValues));
         }
         return read(dataFile.localPath().toFile(), allocator, projectedColumns, residualPredicate, partitionValues);
     }
