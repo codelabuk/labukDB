@@ -15,6 +15,7 @@ import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.VectorSchemaRootAppender;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -22,6 +23,9 @@ import java.util.BitSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 
 /**
  * Hash-based equi-join — {@code INNER}, {@code LEFT}, {@code RIGHT},
@@ -112,8 +116,60 @@ import java.util.Map;
  * {@code SEMI}/{@code ANTI}/{@code NOT_IN} (an {@code IN}/{@code EXISTS}
  * subquery's correlation is always a plain equality, see that
  * translator's own javadoc), so this adds no behavior there.
+ *
+ * <b>Status-table item #72 (Phase C, the follow-up #71's own javadoc
+ * named): parallel probe over one shared, sequentially-built index.</b>
+ * #71 measured that parallelizing the <em>build</em> loop and merging N
+ * partitions' maps back together costs about as much as a second full
+ * sequential build for a mostly-unique-key build side — the thing a
+ * parallel build is supposed to avoid paying twice. That finding is
+ * exactly why this doesn't partition the build side at all: the build
+ * index above is still the one, sequential, process built today (already
+ * proven cheap per #71's own measurement), read-only and safely shared
+ * once built. What <em>does</em> parallelize is the probe loop — the
+ * genuinely duplicatable-fan-out-sensitive work (residual evaluation
+ * plus per-matched-pair column copies) that #71's build loop never had.
+ * {@link #probeChunk} runs the exact same per-row logic as before, over
+ * a contiguous sub-range of probe rows, against the shared index; {@link
+ * #join} splits the probe side into {@code
+ * Runtime.getRuntime().availableProcessors()} contiguous chunks (fewer if
+ * there aren't that many rows) once {@code probeRoot.getRowCount()}
+ * crosses {@link #MIN_PROBE_ROWS_FOR_PARALLEL_PROBE}, submits each chunk
+ * to {@link DecodeThreadPool}, then appends every chunk's own local
+ * result root into the final one <em>in chunk order</em> (not completion
+ * order) — because that ordering, not just any correct interleaving, is
+ * what makes the parallel path produce byte-for-byte the same row order
+ * as the original sequential loop, with no new merge-cost analog of
+ * #71's map-merge problem: merging N independent output roots or N
+ * independent {@link BitSet}s (FULL's unmatched-build tracking) is a
+ * linear append/OR, not a second index build. {@link
+ * DecodeThreadPool#isPoolThread()} guards against submitting to (and
+ * blocking on) the very pool a caller might already be running on, same
+ * reentrancy precaution #70/#71 established.
  */
 public final class HashJoinOperator {
+
+    /**
+     * Below this many probe rows, chunking and submitting to {@link
+     * DecodeThreadPool} costs more than it could ever save — same
+     * "measure before assuming parallel is a win" discipline #71's own
+     * javadoc applies, just on the probe side instead of the build side.
+     */
+    private static final int MIN_PROBE_ROWS_FOR_PARALLEL_PROBE = 50_000;
+
+    /**
+     * -1 means "decide from {@link #MIN_PROBE_ROWS_FOR_PARALLEL_PROBE} and
+     * core count," same as production. Package-visible purely so {@code
+     * HashJoinParallelProbeStressHarness} can force the same total probe
+     * row count (and therefore the same build-index cost, paid once
+     * either way) through {@code chunkCount == 1} and {@code chunkCount >
+     * 1} for a true apples-to-apples measurement of the probe-chunking
+     * change alone -- comparing it against many separate small join()
+     * calls instead would also be measuring "index rebuilt once vs. N
+     * times," a completely different and far larger effect that has
+     * nothing to do with this item.
+     */
+    int forcedChunkCountForTesting = -1;
 
     public VectorSchemaRoot join(JoinType type,
                                   VectorSchemaRoot left, List<String> leftKeys, String leftAlias,
@@ -250,7 +306,8 @@ public final class HashJoinOperator {
                 outputFields.add(rightAlias == null ? field : renamed(field, rightAlias));
             }
         }
-        VectorSchemaRoot result = VectorSchemaRoot.create(new Schema(outputFields), allocator);
+        Schema outputSchema = new Schema(outputFields);
+        VectorSchemaRoot result = VectorSchemaRoot.create(outputSchema, allocator);
         result.allocateNew();
 
         List<FieldVector> leftAllVectors = left.getFieldVectors();
@@ -258,26 +315,154 @@ public final class HashJoinOperator {
         int leftFieldCount = leftAllVectors.size();
         int rightFieldCount = rightAllVectors.size();
 
-        // Only FULL needs this -- it's the only type with a second,
-        // unmatched-build-side pass.
-        BitSet matchedBuildRows = type == JoinType.FULL ? new BitSet(buildRoot.getRowCount()) : null;
+        BuildIndex buildIndex = new BuildIndex(singleColumnFastPath, compositeFastPath, varCharFastPath,
+                longIndex, compositeIndex, varCharIndex, boxedIndex);
+        // Captured once, after every assignment above has already happened --
+        // buildHasNullKey itself isn't effectively final (it's set across
+        // several branches above), so the lambda below closes over this
+        // fixed copy instead.
+        boolean buildHasNullKeyFinal = buildHasNullKey;
 
-        int outRow = 0;
-        for (int p = 0; p < probeRoot.getRowCount(); p++) {
-            List<Integer> matches;
+        int probeRowCount = probeRoot.getRowCount();
+        int chunkCount = forcedChunkCountForTesting > 0 ? Math.min(forcedChunkCountForTesting, Math.max(1, probeRowCount))
+                : (probeRowCount >= MIN_PROBE_ROWS_FOR_PARALLEL_PROBE && !DecodeThreadPool.isPoolThread())
+                ? Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), probeRowCount))
+                : 1;
+        int rowsPerChunk = chunkCount == 0 ? 0 : (probeRowCount + chunkCount - 1) / chunkCount;
+
+        List<Callable<ChunkResult>> tasks = new ArrayList<>(chunkCount);
+        for (int c = 0; c < chunkCount; c++) {
+            int start = c * rowsPerChunk;
+            int end = Math.min(probeRowCount, start + rowsPerChunk);
+            if (start >= end) {
+                continue;
+            }
+            tasks.add(() -> probeChunk(start, end, type, buildIsRight, buildHasNullKeyFinal, buildIndex,
+                    probeKeyVectors, residuals, left, right, leftAllVectors, rightAllVectors, rightFieldCount,
+                    buildRoot.getRowCount(), outputSchema, allocator));
+        }
+
+        List<ChunkResult> chunkResults = tasks.size() <= 1 ? runSequentially(tasks) : runOnDecodeThreadPool(tasks);
+
+        BitSet matchedBuildRows = type == JoinType.FULL ? new BitSet(buildRoot.getRowCount()) : null;
+        try {
+            // Appended in chunk order (tasks.get(i) corresponds to
+            // chunkResults.get(i) regardless of which finished first --
+            // see this class's own javadoc for why that ordering matters).
+            for (ChunkResult chunkResult : chunkResults) {
+                VectorSchemaRootAppender.append(result, chunkResult.localResult());
+                if (matchedBuildRows != null) {
+                    matchedBuildRows.or(chunkResult.matchedBuildRows());
+                }
+            }
+        } finally {
+            for (ChunkResult chunkResult : chunkResults) {
+                chunkResult.localResult().close();
+            }
+        }
+
+        int outRow = result.getRowCount();
+        if (type == JoinType.FULL) {
+            // Unmatched build-side (right) rows -- preserve them, null-pad
+            // the left side. buildRoot == right whenever type == FULL (see
+            // buildIsRight above), so matchedBuildRows indexes right's rows.
+            for (int r = 0; r < buildRoot.getRowCount(); r++) {
+                if (!matchedBuildRows.get(r)) {
+                    outRow = emitBuildOnlyNullPadded(r, leftFieldCount, rightAllVectors, result, outRow);
+                }
+            }
+            result.setRowCount(outRow);
+        }
+
+        return result;
+    }
+
+    /** Everything one probe chunk needs to look itself up against the shared, already-built, read-only build index -- see this class's own javadoc for why the build side itself is never chunked. */
+    private record BuildIndex(boolean singleColumnFastPath, boolean compositeFastPath, boolean varCharFastPath,
+                               Map<Long, List<Integer>> longIndex, Map<CompositeLongKey, List<Integer>> compositeIndex,
+                               Map<CompositeVarCharKey, List<Integer>> varCharIndex, Map<List<Object>, List<Integer>> boxedIndex) {
+        List<Integer> lookup(List<FieldVector> probeKeyVectors, int p) {
             if (singleColumnFastPath) {
                 FieldVector probeKey = probeKeyVectors.get(0);
-                matches = probeKey.isNull(p) ? null : longIndex.get(LongEncoding.encodeLong(probeKey, p));
+                return probeKey.isNull(p) ? null : longIndex.get(LongEncoding.encodeLong(probeKey, p));
             } else if (compositeFastPath) {
                 CompositeLongKey key = compositeKeyTuple(probeKeyVectors, p);
-                matches = key == null ? null : compositeIndex.get(key);
+                return key == null ? null : compositeIndex.get(key);
             } else if (varCharFastPath) {
                 CompositeVarCharKey key = compositeVarCharKeyTuple(probeKeyVectors, p);
-                matches = key == null ? null : varCharIndex.get(key);
+                return key == null ? null : varCharIndex.get(key);
             } else {
                 List<Object> key = keyTuple(probeKeyVectors, p);
-                matches = key == null ? null : boxedIndex.get(key);
+                return key == null ? null : boxedIndex.get(key);
             }
+        }
+    }
+
+    /** One probe chunk's own output root plus (FULL only) its own view of which build rows it matched -- both merged into the caller's shared state only after every chunk has finished, never concurrently. */
+    private record ChunkResult(VectorSchemaRoot localResult, BitSet matchedBuildRows) {
+    }
+
+    /**
+     * Runs {@code tasks} with no executor at all -- used whenever there's
+     * exactly one chunk (the join is too small to bother, or this call is
+     * already running on a {@link DecodeThreadPool} worker thread), so the
+     * non-parallel case pays zero submission/Future overhead and behaves
+     * identically to the pre-#72 code.
+     */
+    private static List<ChunkResult> runSequentially(List<Callable<ChunkResult>> tasks) {
+        List<ChunkResult> results = new ArrayList<>(tasks.size());
+        for (Callable<ChunkResult> task : tasks) {
+            try {
+                results.add(task.call());
+            } catch (Exception e) {
+                throw e instanceof RuntimeException re ? re : new RuntimeException(e);
+            }
+        }
+        return results;
+    }
+
+    /** Submits every chunk to {@link DecodeThreadPool} and blocks on each in chunk order -- correctness (ordering, matched-row union) never depends on completion order, only this collection order does. */
+    private static List<ChunkResult> runOnDecodeThreadPool(List<Callable<ChunkResult>> tasks) {
+        List<Future<ChunkResult>> futures = new ArrayList<>(tasks.size());
+        for (Callable<ChunkResult> task : tasks) {
+            futures.add(DecodeThreadPool.get().submit(task));
+        }
+        List<ChunkResult> results = new ArrayList<>(tasks.size());
+        try {
+            for (Future<ChunkResult> future : futures) {
+                results.add(future.get());
+            }
+            return results;
+        } catch (ExecutionException | InterruptedException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            for (ChunkResult result : results) {
+                result.localResult().close();
+            }
+            Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+            throw cause instanceof RuntimeException re ? re : new RuntimeException("A parallel probe chunk failed", cause);
+        }
+    }
+
+    /**
+     * Exactly the pre-#72 per-row probe loop body, scoped to {@code [startProbeRow, endProbeRow)}
+     * and writing into its own fresh local result root instead of a shared one -- see this class's
+     * own top-level javadoc for why that's the whole trick (shared, read-only index; independent,
+     * mergeable-after-the-fact output).
+     */
+    private static ChunkResult probeChunk(int startProbeRow, int endProbeRow, JoinType type, boolean buildIsRight,
+                                           boolean buildHasNullKey, BuildIndex buildIndex, List<FieldVector> probeKeyVectors,
+                                           List<ResidualCondition> residuals, VectorSchemaRoot left, VectorSchemaRoot right,
+                                           List<FieldVector> leftAllVectors, List<FieldVector> rightAllVectors,
+                                           int rightFieldCount, int buildRowCount, Schema outputSchema, BufferAllocator allocator) {
+        VectorSchemaRoot localResult = VectorSchemaRoot.create(outputSchema, allocator);
+        localResult.allocateNew();
+        BitSet matchedBuildRows = type == JoinType.FULL ? new BitSet(buildRowCount) : null;
+
+        int outRow = 0;
+        for (int p = startProbeRow; p < endProbeRow; p++) {
+            List<Integer> matches = buildIndex.lookup(probeKeyVectors, p);
 
             if (matches != null && !residuals.isEmpty()) {
                 List<Integer> residualMatches = new ArrayList<>();
@@ -297,7 +482,7 @@ public final class HashJoinOperator {
                 }
                 if (type == JoinType.ANTI) {
                     // ANTI asserts "no match exists" -- this probe row qualifies, emit it once, own columns only.
-                    outRow = emitProbeOnly(p, leftAllVectors, result, outRow);
+                    outRow = emitProbeOnly(p, leftAllVectors, localResult, outRow);
                     continue;
                 }
                 if (type == JoinType.NOT_IN) {
@@ -306,14 +491,14 @@ public final class HashJoinOperator {
                     // TRUE, so this probe row is suppressed instead of
                     // emitted (standard SQL NULL-poisoning, see javadoc).
                     if (!buildHasNullKey) {
-                        outRow = emitProbeOnly(p, leftAllVectors, result, outRow);
+                        outRow = emitProbeOnly(p, leftAllVectors, localResult, outRow);
                     }
                     continue;
                 }
                 // LEFT/FULL: buildIsRight is always true here (see above),
                 // so the probe side is always "left" -- preserve it,
                 // null-pad the right side.
-                outRow = emitProbeOnlyNullPadded(p, leftAllVectors, rightFieldCount, result, outRow);
+                outRow = emitProbeOnlyNullPadded(p, leftAllVectors, rightFieldCount, localResult, outRow);
                 continue;
             }
 
@@ -321,7 +506,7 @@ public final class HashJoinOperator {
                 // A match exists -- emit this probe row once, regardless of
                 // how many build-side rows matched (no fan-out: SEMI only
                 // ever asserts existence, never multiplies rows).
-                outRow = emitProbeOnly(p, leftAllVectors, result, outRow);
+                outRow = emitProbeOnly(p, leftAllVectors, localResult, outRow);
                 continue;
             }
             if (type == JoinType.ANTI || type == JoinType.NOT_IN) {
@@ -334,23 +519,12 @@ public final class HashJoinOperator {
                 }
                 int leftRow = buildIsRight ? p : buildMatchRow;
                 int rightRow = buildIsRight ? buildMatchRow : p;
-                outRow = emitMatchedPair(leftRow, rightRow, leftAllVectors, rightAllVectors, result, outRow);
+                outRow = emitMatchedPair(leftRow, rightRow, leftAllVectors, rightAllVectors, localResult, outRow);
             }
         }
 
-        if (type == JoinType.FULL) {
-            // Unmatched build-side (right) rows -- preserve them, null-pad
-            // the left side. buildRoot == right whenever type == FULL (see
-            // buildIsRight above), so buildMatchRows indexes right's rows.
-            for (int r = 0; r < buildRoot.getRowCount(); r++) {
-                if (!matchedBuildRows.get(r)) {
-                    outRow = emitBuildOnlyNullPadded(r, leftFieldCount, rightAllVectors, result, outRow);
-                }
-            }
-        }
-
-        result.setRowCount(outRow);
-        return result;
+        localResult.setRowCount(outRow);
+        return new ChunkResult(localResult, matchedBuildRows);
     }
 
     private static int emitMatchedPair(int leftRow, int rightRow, List<FieldVector> leftAllVectors,
@@ -409,7 +583,7 @@ public final class HashJoinOperator {
      * {@code PredicateFilterOperator}/{@code decode.PredicateMatcher}
      * already apply).
      */
-    private boolean residualsSatisfied(List<ResidualCondition> residuals, VectorSchemaRoot left, int leftRow,
+    private static boolean residualsSatisfied(List<ResidualCondition> residuals, VectorSchemaRoot left, int leftRow,
                                         VectorSchemaRoot right, int rightRow) {
         for (ResidualCondition residual : residuals) {
             FieldVector leftVector = left.getVector(residual.leftColumn());
@@ -434,7 +608,7 @@ public final class HashJoinOperator {
     }
 
     /** Same boxed-value comparison scope as {@link #getValue}'s own type set -- String compared lexicographically, every other supported type numerically. */
-    private int compareBoxed(Object left, Object right, ResidualCondition residual) {
+    private static int compareBoxed(Object left, Object right, ResidualCondition residual) {
         if (left instanceof String ls && right instanceof String rs) {
             return ls.compareTo(rs);
         }
@@ -459,7 +633,7 @@ public final class HashJoinOperator {
         };
     }
 
-    private List<Object> keyTuple(List<FieldVector> keyVectors, int row) {
+    private static List<Object> keyTuple(List<FieldVector> keyVectors, int row) {
         List<Object> key = new ArrayList<>(keyVectors.size());
         for (FieldVector v : keyVectors) {
             if (v.isNull(row)) {
@@ -561,7 +735,7 @@ public final class HashJoinOperator {
 
     // Same boxed-value get/set pattern AggregateOperator already uses -- two
     // independent, small occurrences don't yet justify a shared utility.
-    private Object getValue(FieldVector vector, int index) {
+    private static Object getValue(FieldVector vector, int index) {
         if (vector.isNull(index)) {
             return null;
         }

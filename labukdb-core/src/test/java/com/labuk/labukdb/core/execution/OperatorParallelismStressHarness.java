@@ -53,12 +53,15 @@ public final class OperatorParallelismStressHarness {
     // ---- AggregateOperator: parallel partial-aggregate-then-merge (#71) vs. the original sequential single pass ----
 
     /**
-     * Same reasoning as {@link #benchmarkHashJoin} -- times {@link
-     * AggregateOperator#singleColumnPartialOverRange}/{@code
+     * Times {@link AggregateOperator#singleColumnPartialOverRange}/{@code
      * computeSingleColumnPartials} directly (both package-visible for
      * this harness) instead of the whole {@code aggregate()} call, since
      * the merge-into-final-result and output-row-construction steps
-     * after this are unchanged by this item either way.
+     * after this are unchanged by this item either way. (#72's own
+     * {@code HashJoinOperator} parallel-probe benchmark lives in its own
+     * {@code HashJoinParallelProbeStressHarness}, not here -- this class's
+     * own top-level javadoc already explains why no hash-join benchmark
+     * remains in this particular harness.)
      */
     private static void benchmarkAggregate(BufferAllocator allocator) {
         long[] groupIds = new long[ROW_COUNT];
