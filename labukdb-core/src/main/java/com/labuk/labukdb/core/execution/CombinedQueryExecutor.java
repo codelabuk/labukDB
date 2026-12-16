@@ -51,6 +51,14 @@ import java.util.concurrent.Callable;
  * {@link AggregateOperator#aggregate}, then optionally
  * {@link SortLimitOperator#sortAndLimit}. Callers own the returned root
  * and must close it.
+ *
+ * <b>Status-table item #53:</b> this "combine everything, then sort"
+ * default is itself a memory-unbounded path — for a plain {@code ORDER
+ * BY} (no {@code GROUP BY}/aggregate) over enough files, {@link #execute}
+ * routes to {@link SpillableSortExecutor} instead, which never holds more
+ * than one file's decoded batch (or one bounded merge pass's worth of
+ * already-shrunk spill runs) in memory at once. See that class's own
+ * javadoc for the mechanism and its named boundaries.
  */
 public final class CombinedQueryExecutor {
 
@@ -80,6 +88,16 @@ public final class CombinedQueryExecutor {
                                      List<AggregateSpec> aggregates, List<GroupingSpec> groupingFunctions,
                                      List<SortKey> sortKeys, long limit,
                                      BufferAllocator allocator) throws IOException {
+        // Status-table item #53: a plain (no GROUP BY/aggregate) ORDER BY
+        // over enough files to risk not fitting in memory at once skips
+        // this method's own "combine everything, then sort" path entirely
+        // -- see SpillableSortExecutor's own javadoc for the mechanism and
+        // why GROUP BY/aggregate queries are explicitly excluded here.
+        if (groupByColumns.isEmpty() && aggregates.isEmpty() && groupingSets.isEmpty()
+                && !sortKeys.isEmpty() && files.size() > SpillableSortExecutor.MIN_FILES_FOR_SPILL) {
+            return new SpillableSortExecutor().sortSpillingToDisk(files, projectedColumns, sortKeys, limit, allocator);
+        }
+
         VectorSchemaRoot current = null;
         try {
             List<VectorSchemaRoot> decoded = decodeAllFiles(files, projectedColumns, allocator);
