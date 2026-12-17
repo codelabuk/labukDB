@@ -74,26 +74,108 @@ import java.util.Set;
  * mechanics the rest of the engine is deliberately built from scratch to
  * understand.
  *
- * <b>Subset supported, stated plainly:</b> {@code SELECT <col> | <AGGFUNC>(<col>)
- * AS <alias> FROM <table> [WHERE <predicate>] [GROUP BY <col>,...]
- * [ORDER BY <col> [ASC|DESC],...] [LIMIT <n>]}. Predicate:
+ * <b>Subset supported, stated plainly:</b> {@code [WITH RECURSIVE
+ * <alias> AS (<anchor> UNION ALL <recursive>)] SELECT <col> |
+ * <AGGFUNC>(<col>) AS <alias> | <arithmetic/UDF expr> AS <alias> |
+ * <window function> OVER (...) AS <alias> FROM <table> | (<SELECT ...>)
+ * AS <alias> [, LATERAL (<SELECT ...>) AS <alias> | CROSS JOIN LATERAL
+ * (...) | LEFT JOIN LATERAL (...) ON true] [JOIN <table> ON <col> <op>
+ * <col> [AND ...]] [WHERE <predicate>] [GROUP BY <col>,... | GROUPING
+ * SETS(...) | CUBE(...) | ROLLUP(...)] [ORDER BY <col> [ASC|DESC],...]
+ * [LIMIT <n>] [UNION | UNION ALL <another SELECT ...>]}. Predicate:
  * {@code =}/{@code !=}/{@code <}/{@code <=}/{@code >}/{@code >=},
  * {@code AND}/{@code OR}, {@code IN (...)}, {@code LIKE} — exactly
  * {@link Predicate}'s own capability, no more (it deliberately has no
  * generic {@code NOT}, see its javadoc). Aggregate functions:
  * {@code COUNT}/{@code SUM}/{@code AVG}/{@code MIN}/{@code MAX} —
  * exactly {@link AggregateFunction}'s set; an aggregate {@code SELECT}
- * item requires an alias.
+ * item requires an alias. Every piece above this grammar sketch beyond
+ * a single-table {@code SELECT}/{@code WHERE}/{@code GROUP
+ * BY}/{@code ORDER BY}/{@code LIMIT} is a later, independently added
+ * increment, each covered in its own paragraph below or pointed at from
+ * one — not a separate, bolted-on code path, just this same grammar
+ * extended one piece at a time.
  *
  * <b>Rejected with a clear error, not silently mishandled:</b>
  * {@code NOT}/{@code NOT LIKE} ({@link Predicate} has no generic
  * negation outside {@code NOT IN}/{@code NOT EXISTS}'s own dedicated
- * handling below), {@code IS NULL}, a derived table in {@code FROM}
- * (e.g. {@code FROM (SELECT ...) AS t}), anything other than a plain
- * {@code SELECT} (no {@code UNION} etc.), and {@code COUNT(*)} —
- * matches {@code AggregateOperator}'s existing, pre-existing
- * {@code COUNT(column)}-only semantics (counts non-null values of a
- * named column), not a new limitation introduced here.
+ * handling below), {@code IS NULL}, {@code CROSS}/{@code NATURAL}/
+ * {@code SEMI} joins, a {@code JOIN ... ON} with no equality comparison
+ * at all (see the non-equi paragraph below), a user-defined function
+ * call inside {@code WHERE} (only a {@code SELECT} expression may call
+ * one — {@link Predicate} has no function-call concept), and
+ * {@code COUNT(*)} — matches {@code AggregateOperator}'s existing,
+ * pre-existing {@code COUNT(column)}-only semantics (counts non-null
+ * values of a named column), not a new limitation introduced here.
+ *
+ * <b>{@code GROUPING SETS}/{@code CUBE}/{@code ROLLUP}:</b> {@code
+ * GROUP BY}'s richer forms for subtotal rows, resolved by {@link
+ * #extractGroupingSets} (that method's own javadoc has the exact
+ * expansion rules) into the same {@code List<List<String>>} shape
+ * {@code AggregateOperator} already executes one grouping set at a
+ * time; {@code GROUPING(col)}/{@code GROUPING_ID(col1, ...)} read back
+ * which columns were actually grouped versus rolled up into a given
+ * output row. Works with a plain query or a {@code JOIN}; rejected
+ * inside a derived table's outer query or a scalar subquery (seeing a
+ * single flattened value there, not several grouping-set rows, would be
+ * ambiguous).
+ *
+ * <b>Window functions</b> ({@code ROW_NUMBER}/{@code RANK}/{@code
+ * DENSE_RANK}, and {@code SUM}/{@code COUNT}/{@code AVG}/{@code MIN}/
+ * {@code MAX} used as a window function instead of a {@code GROUP BY}
+ * aggregate): see {@link #toWindowFunctionSpec} and {@code
+ * execution.WindowFunctionOperator}'s own javadoc for the exact
+ * {@code OVER (PARTITION BY ... ORDER BY ...)} grammar and running-vs-
+ * whole-partition semantics. Every input row survives (unlike {@code
+ * GROUP BY}, which collapses rows); can't combine with an aggregate,
+ * a computed {@code SELECT} expression, or {@code GROUP BY} in the same
+ * query, and single-table queries only for now.
+ *
+ * <b>User-defined functions:</b> see {@link UdfRegistry}'s own javadoc
+ * for registration and scope — in short, a plain-{@code double}
+ * scalar function the embedding Java program registers by name before a
+ * query runs, callable inside a computed {@code SELECT} expression
+ * (composed freely with arithmetic and other calls, nested calls
+ * included) and nowhere else yet.
+ *
+ * <b>A derived table in {@code FROM} ({@code FROM (SELECT ...) AS t}):</b>
+ * see {@link #translateDerivedTable}'s own javadoc for the exact scope
+ * — the inner query reuses this same single-query translation
+ * (so most things a top-level query can do, it can do too), but a
+ * derived table can't itself be combined with a {@code JOIN}, another
+ * subquery, or {@code GROUPING SETS}/{@code CUBE}/{@code ROLLUP} on the
+ * outer query wrapped around it.
+ *
+ * <b>Lateral joins</b> ({@code FROM a, LATERAL (SELECT ...) AS b}, or
+ * {@code CROSS JOIN LATERAL (...)}, or {@code LEFT JOIN LATERAL (...)
+ * ON true}): see {@link #translateLateralJoin}'s own javadoc for the
+ * exact scope — exactly one lateral step, no other explicit {@code
+ * JOIN} alongside it, the lateral subquery itself a single plain table
+ * correlated back to the outer row by at least one {@code inner.col =
+ * outer.col} condition in its own {@code WHERE}.
+ *
+ * <b>{@code WITH RECURSIVE}</b> ({@code WITH RECURSIVE alias AS (anchor
+ * UNION ALL recursive) SELECT ... FROM alias}): see {@link
+ * #translateRecursiveCte} and {@link SqlQuery.RecursiveCte}'s own
+ * javadoc — scoped to hierarchy/graph-style traversal, not
+ * general-purpose recursion: the anchor must be a plain real table (no
+ * {@code JOIN}/{@code GROUP BY}/window function/computed expression),
+ * the recursive branch must be exactly one equi-{@code JOIN} between a
+ * real table and the CTE's own name on one side only, iterated to a
+ * fixed point with a 10,000-iteration safety cap. The classic
+ * no-{@code JOIN}, {@code n + 1}-style counting idiom is out of scope —
+ * nothing to join against means nothing to make that shape advance.
+ *
+ * <b>Cost-based join reordering:</b> a separate, later step —
+ * {@code core.logical.JoinOrderPlanner} (status-table #54) — reorders a
+ * chain of three or more plain {@code INNER} steps (real row-count-else-
+ * byte-size estimates, cheapest table first) <em>after</em> this class
+ * has already produced the {@link SqlQuery}; this translator itself
+ * always preserves SQL-text join order. Any {@code LEFT}/{@code
+ * RIGHT}/{@code FULL}/{@code SEMI}/{@code ANTI}/{@code NOT_IN} step
+ * anywhere in the chain disables reordering for the whole query, since
+ * reordering those (unlike a chain of {@code INNER} joins) can change
+ * the result.
  *
  * <b>Scalar subqueries, SQL engine Phase 4 increment 2:</b> {@code WHERE
  * x OP (SELECT ...)} is parsed into a {@link SqlQuery.ScalarSubquery} —
@@ -156,9 +238,13 @@ import java.util.Set;
  * {@code LIMIT} combined with a join run exactly like the single-table
  * path — {@code AggregateOperator}/{@code SortLimitOperator} on the
  * join's combined output, unchanged. Still no {@code CROSS}/
- * {@code NATURAL}/{@code SEMI} joins, no cost-based *join order*
- * (build/probe *side* selection within an already-fixed {@code INNER}
- * step is a separate, implemented thing — see {@code HashJoinOperator}).
+ * {@code NATURAL}/{@code SEMI} joins. This translator itself always
+ * preserves SQL-text join order — cost-based reordering of a pure
+ * {@code INNER} chain happens as a separate, later step against the
+ * {@link SqlQuery} this class produces (see the "Cost-based join
+ * reordering" paragraph above), and build/probe *side* selection within
+ * an already-fixed {@code INNER} step is a separate, already-implemented
+ * thing too (see {@code HashJoinOperator}).
  * <p>
  * <b>Non-equi {@code ON} conditions (SQL engine Phase 3, non-equi
  * increment):</b> {@code ON} may AND-combine any mix of {@code =} and

@@ -212,14 +212,23 @@ bin/labukdb query --sql "SELECT * FROM logs" --as-of 2026-07-17T00:00:00Z
 **Supported subset:**
 
 ```
-SELECT <col> | <AGGFUNC>(<col>) AS <alias> | <arithmetic expr> AS <alias> [, ...]
-FROM <table>
-[[INNER|LEFT|RIGHT|FULL] JOIN <table> ON <col> = <col> [AND ...]] [, ...]
+[WITH RECURSIVE <alias> [(<cols>)] AS (<anchor> UNION ALL <recursive>)]
+SELECT <col> | <AGGFUNC>(<col>) AS <alias> | <arithmetic expr> AS <alias>
+     | <window function> OVER (...) AS <alias> [, ...]
+FROM <table> | (<SELECT ...>) AS <alias>
+[, LATERAL (<SELECT ...>) AS <alias> | CROSS JOIN LATERAL (...) | LEFT JOIN LATERAL (...) ON true]
+[[INNER|LEFT|RIGHT|FULL] JOIN <table> ON <col> <op> <col> [AND ...]] [, ...]
 [WHERE <predicate>]
-[GROUP BY <col> [, ...]]
+[GROUP BY <col> [, ...] | GROUPING SETS (...) | CUBE (...) | ROLLUP (...)]
 [ORDER BY <col> [ASC|DESC] [, ...]]
 [LIMIT <n>]
+[UNION | UNION ALL <another SELECT ...>]
 ```
+
+A plain, single-table query stays exactly as simple as it looks; every
+extra piece below (joins, subqueries, grouping extras, window
+functions, recursive queries, lateral joins, derived tables, `UNION`)
+is there if a query needs it, with its own, sometimes narrower, rules.
 
 - Predicate: `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `IN (...)`,
   `LIKE` — exactly `Predicate`'s own capability.
@@ -233,24 +242,80 @@ FROM <table>
   (either operand `NULL` makes the whole result `NULL`); dividing by a
   non-null zero is a runtime error, not `Infinity`/`NaN`. Computed
   columns print after every plain column regardless of their position in
-  the `SELECT` list, and can't be combined with `GROUP BY`/an aggregate.
-  Not yet supported inside a `UNION` branch or a derived table's
-  inner/outer query (rejected with a clear error).
+  the `SELECT` list, and can't be combined with `GROUP BY`/an aggregate,
+  a `UNION` branch, a derived table, or `WITH RECURSIVE`'s own branches.
+  A user-defined function (see below) can be used anywhere inside one.
+- **User-defined functions** — the embedding Java program registers a
+  named function (fixed number of arguments, all `double`s in and a
+  `double` out) before running any query; a registered name can then be
+  called inside a computed `SELECT` expression like `my_func(a, b) AS x`,
+  composed freely with arithmetic and other function calls. Not usable
+  inside `WHERE` yet — only inside a `SELECT` expression.
 - A plain `SELECT`+`WHERE` (no `GROUP BY`/aggregates/`ORDER BY`/`LIMIT`)
   streams results per-file as it reads them. Anything needing `GROUP BY`/
   `ORDER BY`/`LIMIT` is answered by `CombinedQueryExecutor` — every
   surviving file is decoded and combined first, because those can't be
   answered correctly file-by-file (a per-file top-N or per-file count
-  would be silently wrong). Unlike the flag-based path, a bare SQL
+  would be silently wrong). A big `ORDER BY` across many files spills
+  to disk instead of holding everything in memory at once (see
+  `docs/ARCHITECTURE.md`). Unlike the flag-based path, a bare SQL
   `SELECT` with no `LIMIT` clause prints **every** matching row — that's
   what "no `LIMIT`" means in SQL, so it isn't silently capped at 50.
-- `JOIN` — any number of tables, `INNER`/`LEFT`/`RIGHT`/`FULL`, equi-join
-  only (`ON` must be `AND`-combined column-to-column equalities). Each
-  table may be a different format — a Delta table can join an Iceberg
-  table with no format-specific code. Every column anywhere in the query
-  must be table-qualified (`a.service`, not `service`) once a `JOIN` is
-  present. `GROUP BY`/aggregates/`ORDER BY`/`LIMIT` all combine with a
-  `JOIN` normally, applied to the joined result.
+- **`GROUPING SETS (...)`, `CUBE (...)`, `ROLLUP (...)`** — `GROUP BY`'s
+  richer forms for subtotals: `CUBE(a, b)` produces every combination
+  of `a`/`b` being grouped or not (`{a,b}`, `{a}`, `{b}`, `{}` — a grand
+  total row); `ROLLUP(a, b)` produces just the hierarchical prefixes
+  (`{a,b}`, `{a}`, `{}`). `GROUPING(col)`/`GROUPING_ID(col1, ...)` tell
+  you, per output row, whether a given column was actually grouped in
+  that row or rolled up into a subtotal. Works with a plain query or a
+  `JOIN`; not inside a derived table's outer query or a scalar
+  subquery.
+- **Window functions** (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, and
+  `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` used as a window function) — e.g.
+  `RANK() OVER (PARTITION BY region ORDER BY amount DESC) AS rnk`.
+  Unlike `GROUP BY`, every input row survives — a window function adds
+  one new column per row instead of collapsing rows into groups. With
+  no `ORDER BY` inside the `OVER (...)`, an aggregate window function
+  gives the same whole-partition value to every row in that partition;
+  with an `ORDER BY` inside it, it gives a running/cumulative value
+  instead. Single-table queries only for now.
+- **Recursive queries** (`WITH RECURSIVE ... AS (anchor UNION ALL
+  recursive) SELECT ... FROM <alias>`) — for hierarchy/graph-style
+  lookups (an employee's management chain, a graph's reachable nodes),
+  not general-purpose recursion. The anchor must be a plain, real
+  table with no `JOIN`/`GROUP BY`/window function/computed expression;
+  the recursive branch must be exactly one equi-`JOIN` between a real
+  table and the CTE's own name (on one side only), run repeatedly until
+  it stops producing new rows (capped at 10,000 iterations as a safety
+  net). The classic "generate the numbers 1 to N" style of recursive
+  query (no `JOIN` at all, just `n + 1`) isn't supported — there's no
+  table to join against to make that kind of query advance.
+- `JOIN` — any number of tables, `INNER`/`LEFT`/`RIGHT`/`FULL`, with an
+  `ON` clause of one or more `AND`-combined column-to-column
+  comparisons. At least one of them must be an equality (`=`); the rest
+  may be `!=`/`<`/`<=`/`>`/`>=` (e.g. `ON a.id = b.id AND a.lo < b.hi`)
+  — there must always be at least one equality to build the join's hash
+  table from. Each table may be a different format — a Delta table can
+  join an Iceberg table with no format-specific code. Every column
+  anywhere in the query must be table-qualified (`a.service`, not
+  `service`) once a `JOIN` is present. `GROUP BY`/aggregates/`ORDER BY`/
+  `LIMIT` all combine with a `JOIN` normally, applied to the joined
+  result. A chain of three or more plain `INNER` joins is automatically
+  reordered to run the cheapest table first — a query that mixes in any
+  `LEFT`/`RIGHT`/`FULL` step keeps the exact order written, since
+  reordering those could change the result. `CROSS`/`NATURAL` joins
+  aren't supported.
+- **Lateral joins** (`FROM a, LATERAL (SELECT ...) AS b`, or `CROSS JOIN
+  LATERAL (...)`, or `LEFT JOIN LATERAL (...) ON true`) — a per-row
+  subquery, useful for "top N per group" style queries. Exactly one
+  lateral step, with no other explicit `JOIN` alongside it; the lateral
+  subquery itself must be a single plain table correlated back to the
+  outer row by at least one `inner.col = outer.col` condition in its own
+  `WHERE`.
+- A derived table in `FROM` (`FROM (SELECT ...) AS t`) — the inner query
+  can be most things a top-level query can, but a derived table can't
+  itself be combined with a `JOIN`, another subquery, or `GROUPING
+  SETS`/`CUBE`/`ROLLUP` on the outer query around it.
 - `IN (SELECT ...)`, `NOT IN (SELECT ...)`, `EXISTS (SELECT ...)`,
   `NOT EXISTS (SELECT ...)` — decorrelated internally into a join (same
   "every column must be table-qualified" rule as above kicks in once one
@@ -279,6 +344,14 @@ FROM <table>
   FROM c))`) is also supported, scoped to the subquery's own alias only
   (not the top-level outer query's — a doubly-correlated subquery two
   levels up isn't supported).
+- `UNION`/`UNION ALL` — each branch is translated as its own complete
+  query, so a branch may be a join, have its own `WHERE`/`GROUP BY`/
+  aggregates/`ORDER BY`/`LIMIT`, or its own subqueries, all independently.
+  Every branch in the chain must use the same operator (all `UNION`, or
+  all `UNION ALL` — not mixed); `INTERSECT`/`EXCEPT` aren't supported.
+  An `ORDER BY` trailing the *whole* chain (outside every branch's own
+  parentheses) isn't supported yet — a per-branch `ORDER BY`/`LIMIT`
+  inside one branch's own parentheses is fine.
 
 A group-by-less aggregate scalar subquery over zero matching files
 (e.g. `(SELECT SUM(y) FROM b)` when `b` has no data at all) now
@@ -297,11 +370,11 @@ short-circuit the whole outer query to zero rows, same as any other
 | `NOT`, `NOT LIKE`, `NOT IN (<literal list>)` | `Predicate` has no generic negation — see its javadoc. `NOT IN (SELECT ...)` *is* supported (see above); only the literal-list form is rejected. |
 | `IS NULL` | not a supported predicate shape |
 | A scalar subquery with its own `JOIN` or `GROUP BY` inside it | not implemented yet |
-| A derived table in `FROM` (`FROM (SELECT ...) AS t`) | not implemented yet |
-| `CROSS`/`NATURAL` join, non-equi `ON` conditions | not implemented yet |
+| `CROSS`/`NATURAL` join, or a `JOIN ... ON` with no equality at all | not implemented yet — a join always needs at least one `=` to build its hash table from |
 | A `WHERE` condition on the non-preserved side of `LEFT`/`RIGHT`, or on either side of `FULL` | pre-filtering it before the join would silently change which rows get null-padded — a condition on the preserved side is fine |
 | `COUNT(*)` | matches `AggregateOperator`'s pre-existing `COUNT(column)`-only semantics (non-null values of a named column) |
-| A computed `SELECT` expression combined with `GROUP BY`/an aggregate, or used inside a `UNION` branch or a derived table | not implemented yet |
+| A user-defined function call inside `WHERE` | `Predicate` has no function-call concept yet — only inside a `SELECT` expression |
+| A plain (non-recursive) `WITH`, or anything beyond `WITH RECURSIVE`'s own narrow "one real-table anchor, one single-equi-join recursive branch" shape | not implemented yet, see the recursive-query bullet above |
 | `IN` combined with `AND`/`OR` **without parentheses** | see below |
 
 **`IN` must be parenthesized when combined with `AND`/`OR`.** Confirmed

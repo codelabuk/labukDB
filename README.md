@@ -17,13 +17,29 @@ creation, multi-writer concurrency), one small and independently
 testable layer at a time. Use it embedded, in-process, with no server
 (the DuckDB model), or run it as a standalone Arrow Flight server that
 any language with a Flight client binding — Python, Java, Go, Rust, JS —
-connects to unmodified (the Postgres model). A SQL layer sits on top of
-both formats, including a real two-table join.
+connects to unmodified (the Postgres model).
+
+A real SQL layer sits on top of both formats: joins of any kind across
+any number of tables (including lateral joins), subqueries (`IN`,
+`EXISTS`, `NOT IN`, scalar subqueries), `GROUP BY` with `GROUPING
+SETS`/`CUBE`/`ROLLUP`, window functions (`ROW_NUMBER`, `RANK`, running
+totals, and more), recursive queries for hierarchy/graph data,
+user-defined functions, `UNION`, and a query planner that reorders
+joins to run the cheapest one first. Large queries don't just run
+single-threaded, either — file decoding, multi-table joins, and the
+sort/aggregate steps inside a query all split across available CPU
+cores where it actually pays off, reading the same data twice is
+cached so it isn't decoded from scratch each time, and a sort that's
+too big for memory spills to disk instead of crashing.
 
 Writes aren't a demo feature: append, upsert/MERGE, compaction, vacuum,
-multi-writer optimistic concurrency, and creating a brand-new table from
-nothing are all implemented, tested, and **live-verified against a real
-MinIO cluster**, not just a local-disk fixture.
+and creating a brand-new table from nothing are all implemented,
+tested, and **live-verified against a real MinIO cluster**, not just a
+local-disk fixture. Multiple writers can safely write to the same table
+at once too — by default, a conflicting write on real object storage
+fails safely rather than risking data loss, and an opt-in external lock
+makes concurrent writes succeed cleanly instead (see below for why that
+default exists).
 
 **What makes this worth looking at**: real multi-writer correctness
 research, with the failures kept visible rather than papered over. A
@@ -71,6 +87,8 @@ field.
 | [Apache Parquet](https://parquet.apache.org/) | Footer statistics, row-group reads, the `Group` record API |
 | [Apache Arrow](https://arrow.apache.org/) | The in-memory columnar format every decoded row lands in |
 | [Apache Arrow Flight](https://arrow.apache.org/docs/format/Flight.html) | The gRPC-based wire protocol `flight/` serves over |
+| [Apache Iceberg (`iceberg-core`)](https://iceberg.apache.org/) | Reading Iceberg's own manifest/metadata format, rather than reimplementing it by hand |
+| [JSqlParser](https://github.com/JSQLParser/JSqlParser) | Parsing SQL text into the structures the query engine executes |
 
 ---
 
