@@ -206,7 +206,8 @@ final class QueryCommand {
 
             boolean hasComputedColumns = !query.computedColumns().isEmpty();
             boolean hasWindowFunctions = !query.windowFunctions().isEmpty();
-            if (resolved.needsCombine() || hasComputedColumns || hasWindowFunctions) {
+            boolean distinct = query.distinct();
+            if (resolved.needsCombine() || hasComputedColumns || hasWindowFunctions || distinct) {
                 List<String> groupByColumns = resolved.aggregate() != null
                         ? resolved.aggregate().groupByColumns() : List.of();
                 List<AggregateSpec> aggregates = resolved.aggregate() != null
@@ -215,17 +216,20 @@ final class QueryCommand {
                         ? resolved.aggregate().groupingSets() : List.of();
                 List<GroupingSpec> groupingFunctions = resolved.aggregate() != null
                         ? resolved.aggregate().groupingFunctions() : List.of();
-                // Window functions need the full, unsorted, unlimited combined
-                // result -- ranking/running values depend on every matching
-                // row, so the outer ORDER BY/LIMIT must apply strictly after
-                // WindowFunctionOperator runs, not before (see that class's
-                // own javadoc for why). query.windowFunctions() is never
+                // Window functions and DISTINCT both need the full, unsorted,
+                // unlimited combined result before their own transform runs:
+                // ranking/running values depend on every matching row (see
+                // WindowFunctionOperator's own javadoc for why), and DISTINCT
+                // must dedupe the final projected rows before ORDER BY/LIMIT
+                // apply (standard SQL order) -- deduping after a LIMIT would
+                // silently under-count. query.windowFunctions() is never
                 // combined with GROUP BY/aggregates (rejected at translation
                 // time), so groupByColumns/aggregates above are always empty
                 // here regardless.
-                List<SortKey> sortKeys = hasWindowFunctions ? List.of()
+                boolean deferSortLimit = hasWindowFunctions || distinct;
+                List<SortKey> sortKeys = deferSortLimit ? List.of()
                         : resolved.sort() != null ? resolved.sort().sortKeys() : List.of();
-                long limitValue = hasWindowFunctions ? -1
+                long limitValue = deferSortLimit ? -1
                         : resolved.limit() != null ? resolved.limit().limit() : -1;
 
                 try (VectorSchemaRoot combined = new CombinedQueryExecutor().execute(resolved.files(),
@@ -239,10 +243,33 @@ final class QueryCommand {
                             VectorSchemaRoot windowed = new WindowFunctionOperator()
                                     .apply(result, query.columns(), query.windowFunctions(), allocator);
                             result = windowed;
-                            if (!query.orderBy().isEmpty() || query.limit() >= 0) {
+                            // DISTINCT isn't combined with window functions here
+                            // (translation never sets both), but if it were, the
+                            // dedup block below must run on the unsorted result,
+                            // so ORDER BY/LIMIT is skipped here and left to it.
+                            if (!distinct && (!query.orderBy().isEmpty() || query.limit() >= 0)) {
                                 VectorSchemaRoot sorted = new SortLimitOperator()
                                         .sortAndLimit(windowed, query.orderBy(), query.limit(), allocator);
                                 windowed.close();
+                                result = sorted;
+                            }
+                        }
+                        if (distinct) {
+                            // Standard SQL requires ORDER BY to only reference
+                            // columns already in the DISTINCT SELECT list; rather
+                            // than adding separate validation, projecting (above)
+                            // then deduping before this sort means a violation
+                            // simply surfaces as SortLimitOperator's own
+                            // column-not-found error, which is the right outcome.
+                            VectorSchemaRoot deduped = new RowDeduplicator().deduplicate(result, allocator);
+                            if (result != combined) {
+                                result.close();
+                            }
+                            result = deduped;
+                            if (!query.orderBy().isEmpty() || query.limit() >= 0) {
+                                VectorSchemaRoot sorted = new SortLimitOperator()
+                                        .sortAndLimit(deduped, query.orderBy(), query.limit(), allocator);
+                                deduped.close();
                                 result = sorted;
                             }
                         }
@@ -339,7 +366,8 @@ final class QueryCommand {
         return new SqlQuery(query.table(), query.baseAlias(), query.columns(), query.predicate(),
                 query.groupByColumns(), query.aggregates(), query.orderBy(), query.limit(), newJoins,
                 query.scalarSubqueries(), query.derivedFrom(), query.computedColumns(), query.windowFunctions(),
-                query.groupingSets(), query.groupingFunctions(), query.lateralJoin(), query.recursiveCte());
+                query.groupingSets(), query.groupingFunctions(), query.lateralJoin(), query.recursiveCte(),
+                query.distinct());
     }
 
     /**
@@ -453,7 +481,7 @@ final class QueryCommand {
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
                 finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom(),
                 finalComputedColumns, query.windowFunctions(), finalGroupingSets, finalGroupingFunctions,
-                query.lateralJoin(), query.recursiveCte()));
+                query.lateralJoin(), query.recursiveCte(), query.distinct()));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
@@ -508,6 +536,9 @@ final class QueryCommand {
         if (!innerQuery.groupByColumns().isEmpty()) {
             throw new IllegalArgumentException("A scalar subquery with GROUP BY is not supported yet "
                     + "(could produce more than one row): " + innerQuery.table());
+        }
+        if (innerQuery.distinct()) {
+            throw new IllegalArgumentException("DISTINCT inside a scalar subquery is not supported yet: " + innerQuery.table());
         }
         boolean singlePlainColumn = innerQuery.aggregates().isEmpty() && innerQuery.columns().size() == 1;
         boolean singleAggregate = innerQuery.aggregates().size() == 1 && innerQuery.columns().isEmpty();
@@ -740,14 +771,6 @@ final class QueryCommand {
                 current.close();
                 current = aggregated;
             }
-            if (execution.sort() != null || execution.limit() != null) {
-                List<SortKey> sortKeys = execution.sort() != null ? execution.sort().sortKeys() : List.of();
-                long limitValue = execution.limit() != null ? execution.limit().limit() : -1;
-                VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(current, sortKeys, limitValue, allocator);
-                current.close();
-                current = sorted;
-            }
-
             // An aggregate's own output (groupByColumns ++ aggregate
             // outputs) is already the final shape -- same reasoning as
             // the single-table path, so this zero-copy trim (or, with a
@@ -757,7 +780,39 @@ final class QueryCommand {
             // already rejects combining a computed expression with an
             // aggregate, so these two branches never compete.
             boolean hasComputedColumns = !query.computedColumns().isEmpty();
-            VectorSchemaRoot toPrint = execution.aggregate() != null ? current
+            boolean distinct = query.distinct();
+            if (distinct) {
+                // DISTINCT must dedupe the query's final projected output
+                // columns, not the wider joined row, and before ORDER
+                // BY/LIMIT (standard SQL order) -- project down to final
+                // shape now (same logic the tail below uses), dedupe, then
+                // let the sort/limit block further down run on the
+                // already-final, already-deduped `current`.
+                VectorSchemaRoot projected = execution.aggregate() != null ? current
+                        : hasComputedColumns
+                            ? new ComputedColumnOperator().project(current, query.columns(), query.computedColumns(), allocator)
+                            : new VectorSchemaRoot(query.columns().stream().map(current::getVector).toList());
+                VectorSchemaRoot deduped = new RowDeduplicator().deduplicate(projected, allocator);
+                if (execution.aggregate() == null && hasComputedColumns) {
+                    projected.close();
+                }
+                current.close();
+                current = deduped;
+            }
+            if (execution.sort() != null || execution.limit() != null) {
+                List<SortKey> sortKeys = execution.sort() != null ? execution.sort().sortKeys() : List.of();
+                long limitValue = execution.limit() != null ? execution.limit().limit() : -1;
+                VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(current, sortKeys, limitValue, allocator);
+                current.close();
+                current = sorted;
+            }
+
+            // `current` is already the final shape once DISTINCT has run
+            // (projected+deduped above) -- same reasoning as the aggregate
+            // case, so the zero-copy trim/compute-and-trim below only runs
+            // when neither already produced the final shape.
+            boolean alreadyFinalShape = execution.aggregate() != null || distinct;
+            VectorSchemaRoot toPrint = alreadyFinalShape ? current
                     : hasComputedColumns
                         ? new ComputedColumnOperator().project(current, query.columns(), query.computedColumns(), allocator)
                         : new VectorSchemaRoot(query.columns().stream().map(current::getVector).toList());
@@ -767,7 +822,7 @@ final class QueryCommand {
                 System.out.println();
                 System.out.println(toPrint.getRowCount() + " row(s)");
             } finally {
-                if (hasComputedColumns) {
+                if (hasComputedColumns && !alreadyFinalShape) {
                     toPrint.close();
                 }
             }
@@ -880,6 +935,13 @@ final class QueryCommand {
         // rather than silently dropping it.
         if (!query.windowFunctions().isEmpty()) {
             throw new IllegalArgumentException("A window function inside a UNION branch or a "
+                    + "derived table's inner query is not supported yet: " + query.table());
+        }
+        // Same narrower-than-parsing execution boundary as computedColumns/windowFunctions
+        // above: DISTINCT inside a UNION branch or a derived table's inner query is
+        // rejected with a clear error rather than silently dropped.
+        if (query.distinct()) {
+            throw new IllegalArgumentException("DISTINCT inside a UNION branch or a "
                     + "derived table's inner query is not supported yet: " + query.table());
         }
         if (!query.joins().isEmpty()) {
@@ -1195,7 +1257,7 @@ final class QueryCommand {
 
         SqlQuery outerMaterializationQuery = new SqlQuery(query.table(), null, List.copyOf(outerColumnsNeeded),
                 query.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                List.of(), List.of(), List.of(), List.of(), null, null);
+                List.of(), List.of(), List.of(), List.of(), null, null, false);
         Optional<VectorSchemaRoot> outerResult = materializeForUnion(outerMaterializationQuery, catalog, parsed, allocator);
         if (outerResult.isEmpty()) {
             System.out.println("0 row(s)");
@@ -1223,7 +1285,7 @@ final class QueryCommand {
             }
             SqlQuery innerMaterializationQuery = new SqlQuery(innerQuery.table(), null, List.copyOf(innerColumnsNeeded),
                     innerQuery.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                    List.of(), List.of(), List.of(), List.of(), null, null);
+                    List.of(), List.of(), List.of(), List.of(), null, null, false);
             Optional<VectorSchemaRoot> innerResult = materializeForUnion(innerMaterializationQuery, catalog, parsed, allocator);
             if (innerResult.isEmpty()) {
                 if (!lateral.preserveOuterRows()) {
@@ -1474,7 +1536,7 @@ final class QueryCommand {
         SqlQuery realSideQuery = new SqlQuery(realTableName, null, List.copyOf(realColumnsNeeded),
                 baseIsCte ? step.rightPredicate() : recursiveQuery.predicate(),
                 List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                List.of(), List.of(), List.of(), List.of(), null, null);
+                List.of(), List.of(), List.of(), List.of(), null, null, false);
         Optional<VectorSchemaRoot> realSideResult = materializeForUnion(realSideQuery, catalog, parsed, allocator);
         if (realSideResult.isEmpty()) {
             throw new IllegalArgumentException("WITH RECURSIVE's recursive branch where its real table '"

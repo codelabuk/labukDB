@@ -439,7 +439,8 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
                 shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
-                shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(), null, null);
+                shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(),
+                null, null, shape.distinct());
     }
 
     /**
@@ -496,12 +497,15 @@ public final class SqlQueryTranslator {
             throw new IllegalArgumentException("GROUPING SETS/CUBE/ROLLUP on a derived table's outer query "
                     + "is not supported yet: " + outer);
         }
+        if (shape.distinct()) {
+            throw new IllegalArgumentException("DISTINCT on a derived table's outer query is not supported yet: " + outer);
+        }
         List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
                 ? shape.columns() : List.of();
 
         return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
                 shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(),
-                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null, null);
+                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null, null, false);
     }
 
     /**
@@ -568,6 +572,9 @@ public final class SqlQueryTranslator {
         if (inner.getGroupBy() != null) {
             throw new IllegalArgumentException("A LATERAL subquery with GROUP BY is not supported yet: " + lateralJoinNode);
         }
+        if (inner.getDistinct() != null) {
+            throw new IllegalArgumentException("DISTINCT inside a LATERAL subquery is not supported yet: " + lateralJoinNode);
+        }
 
         String outerAlias = aliasOrName(baseTable);
         String innerAlias = lateral.getAlias().getName();
@@ -614,7 +621,7 @@ public final class SqlQueryTranslator {
 
         SqlQuery innerQuery = new SqlQuery(innerTable.getName(), innerAlias, innerColumns,
                 buildConjunctionPredicate(ownFilterConjuncts), List.of(), List.of(), innerOrderBy, innerLimit,
-                List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null, null);
+                List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null, null, false);
 
         Set<String> allAliases = Set.of(outerAlias, innerAlias);
         List<String> outerColumns = new ArrayList<>();
@@ -631,6 +638,9 @@ public final class SqlQueryTranslator {
         }
         if (outer.getGroupBy() != null) {
             throw new IllegalArgumentException("GROUP BY combined with a LATERAL join is not supported yet: " + outer);
+        }
+        if (outer.getDistinct() != null) {
+            throw new IllegalArgumentException("DISTINCT combined with a LATERAL join is not supported yet: " + outer);
         }
 
         Predicate outerPredicate = null;
@@ -672,7 +682,7 @@ public final class SqlQueryTranslator {
         SqlQuery.LateralJoin lateralJoinSpec = new SqlQuery.LateralJoin(outerAlias, innerQuery, correlationKeys, preserveOuterRows);
         return new SqlQuery(baseTable.getName(), outerAlias, outerColumns, outerPredicate, List.of(), List.of(),
                 outerOrderBy, outerLimit, List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(),
-                lateralJoinSpec, null);
+                lateralJoinSpec, null, false);
     }
 
     /** AND-flattens {@code expr} into {@code out}, same top-level-AND-only scope every other WHERE-splitting helper in this class shares. */
@@ -691,7 +701,8 @@ public final class SqlQueryTranslator {
     private record FlatQueryShape(List<String> columns, Predicate predicate, List<String> groupByColumns,
                                    List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit,
                                    List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
-                                   List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions) {
+                                   List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,
+                                   boolean distinct) {
     }
 
     private static FlatQueryShape buildFlatShape(PlainSelect plainSelect) {
@@ -787,7 +798,7 @@ public final class SqlQueryTranslator {
         }
 
         return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, computedColumns,
-                windowFunctions, groupingSets, groupingFunctions);
+                windowFunctions, groupingSets, groupingFunctions, plainSelect.getDistinct() != null);
     }
 
     /** SQL engine, computed SELECT expressions increment 1: {@code +}/{@code -}/{@code *}/{@code /} only -- no scalar functions, no {@code CASE}, no string concatenation. */
@@ -969,13 +980,16 @@ public final class SqlQueryTranslator {
         }
 
         FlatQueryShape shape = buildFlatShape(outer);
+        if (shape.distinct()) {
+            throw new IllegalArgumentException("DISTINCT on WITH RECURSIVE's outer query is not supported yet: " + outer);
+        }
         List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
                 ? shape.columns() : List.of();
 
         return new SqlQuery(null, cteAlias, effectiveColumns, shape.predicate(), shape.groupByColumns(),
                 shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
                 shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(),
-                null, recursiveCte);
+                null, recursiveCte, false);
     }
 
     /** {@code true} iff {@code plainSelect}'s own FROM or any JOIN's right side names {@code tableName}. */
@@ -1244,7 +1258,7 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
                 groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns, List.of(),
-                groupingSets, groupingFunctions, null, null);
+                groupingSets, groupingFunctions, null, null, plainSelect.getDistinct() != null);
     }
 
     private static JoinType joinType(Join join) {

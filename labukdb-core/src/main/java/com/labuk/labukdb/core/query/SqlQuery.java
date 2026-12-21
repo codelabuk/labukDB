@@ -154,6 +154,18 @@ import java.util.List;
  *              CTE's fully-resolved (fixed-point) result exactly the way
  *              a derived table's outer query already applies on top of
  *              {@code derivedFrom}'s materialized result.
+ * @param distinct {@code SELECT DISTINCT} -- {@code true} only for the
+ *              plain single-table path and the join path (explicit
+ *              {@code JOIN} or an {@code IN}/{@code EXISTS}-derived
+ *              one); rejected with a clear error at translation time
+ *              for a derived table, a {@code LATERAL} join, {@code WITH
+ *              RECURSIVE}, a {@code UNION} branch, or a scalar
+ *              subquery, rather than silently ignored -- see {@code
+ *              SqlQueryTranslator}'s own javadoc. Deduplication is
+ *              whole-row, over the query's final projected output
+ *              columns, applied after any {@code GROUP BY}/aggregate
+ *              and before {@code ORDER BY}/{@code LIMIT} (standard SQL
+ *              order) -- see {@code core.execution.RowDeduplicator}.
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
@@ -161,7 +173,7 @@ public record SqlQuery(String table, String baseAlias, List<String> columns, Pre
                         List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom,
                         List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
                         List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,
-                        LateralJoin lateralJoin, RecursiveCte recursiveCte) {
+                        LateralJoin lateralJoin, RecursiveCte recursiveCte, boolean distinct) {
 
     /**
      * One step of a left-deep join chain: joins the table/alias
