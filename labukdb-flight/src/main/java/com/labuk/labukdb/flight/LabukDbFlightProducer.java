@@ -93,24 +93,38 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * Extends {@code NoOpFlightProducer} rather than implementing every
  * {@code FlightProducer} method by hand — {@code DoAction}/{@code
- * DoExchange} remain genuinely out of scope (no CREATE TABLE RPC, no
- * push-based tailing yet), and {@code NoOpFlightProducer} gives them a
+ * DoExchange} remain genuinely out of scope here (no CREATE TABLE RPC,
+ * no push-based tailing yet), and {@code NoOpFlightProducer} gives them a
  * correct "unimplemented" response instead of this class guessing at
  * signatures it doesn't need. {@code ListFlights} IS implemented (see
  * below) — listing catalog entries was a real, immediate use.
+ *
+ * <b>Bug table #15: {@link #catalog}/{@link #storageConf}/{@link
+ * #allocator}/{@link #resolveTableLocation} are {@code protected}, not
+ * {@code private}, specifically so a subclass can add real {@code
+ * DoAction} support (table maintenance: compact/vacuum/structured-SQL/
+ * memory-usage) and MERGE-over-{@code DoPut} without re-deriving table
+ * resolution itself.</b> Confirmed a real embedder ({@code
+ * labuk-library}'s own {@code LocalServer.java}) already had to subclass
+ * this class for exactly that reason, but — lacking access to this
+ * class's own catalog/config — fell back to raw local paths only,
+ * losing catalog-name and remote-table support for its maintenance
+ * actions specifically. See {@link com.labuk.labukdb.serverapp.MaintenanceFlightProducer}
+ * for the officially-supported subclass this project now ships, so a
+ * future embedder doesn't need to re-derive any of this itself.
  */
 public class LabukDbFlightProducer extends NoOpFlightProducer {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
-    private final BufferAllocator allocator;
+    protected final BufferAllocator allocator;
     private final TicketRegistry registry = new TicketRegistry();
     private final ParquetToArrowReader parquetReader = new ParquetToArrowReader();
     private final CombinedQueryExecutor combinedQueryExecutor = new CombinedQueryExecutor();
     private final QueryPlanner queryPlanner = new QueryPlanner();
     private final TableCache tableCache = new TableCache();
-    private final TableCatalog catalog;
-    private final Configuration storageConf;
+    protected final TableCatalog catalog;
+    protected final Configuration storageConf;
     private final Path walRoot;
 
     /**
@@ -221,8 +235,14 @@ public class LabukDbFlightProducer extends NoOpFlightProducer {
      * {@link #resolveTableRoot}) and {@code acceptPut} — resolves exactly
      * one of a catalog name or a raw path/URI to a {@link TableLocation},
      * with remote locations picking up this producer's {@code storageConf}.
+     * Protected (bug table #15) so a maintenance-action subclass (see
+     * {@link com.labuk.labukdb.serverapp.MaintenanceFlightProducer})
+     * resolves a table the exact same catalog-name-or-raw-URI way every
+     * other RPC here already does, instead of a subclass having to
+     * assume every table reference is always a raw local path the way
+     * the real embedder that motivated this item originally had to.
      */
-    private TableLocation resolveTableLocation(String table, String tableRoot) {
+    protected TableLocation resolveTableLocation(String table, String tableRoot) {
         return locationFromRaw(resolveRawLocation(table, tableRoot));
     }
 

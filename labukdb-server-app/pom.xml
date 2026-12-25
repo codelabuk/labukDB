@@ -28,6 +28,14 @@
     real. Without this override, `optional=true` propagates from the
     parent's dependencyManagement and the shaded jar silently ships with
     zero S3A/ADLS classes — verified: it did, before this was added.
+
+    Bug table #15: labukdb-cli (for LabukDbCli.runSql, so
+    MaintenanceFlightProducer's "sql" DoAction can reuse the exact same
+    structured-SQL path bug table #5 already built, rather than a third,
+    separately-maintained SQL execution route) and jsqlparser (`optional`
+    in labukdb-core's own pom, same reasoning as hadoop-aws/hadoop-azure
+    above, same override for the same "this binary genuinely needs it"
+    reason labukdb-cli's own pom already gives).
   -->
   <dependencies>
     <dependency>
@@ -39,6 +47,10 @@
       <artifactId>labukdb-flight</artifactId>
     </dependency>
     <dependency>
+      <groupId>com.labuk</groupId>
+      <artifactId>labukdb-cli</artifactId>
+    </dependency>
+    <dependency>
       <groupId>org.apache.hadoop</groupId>
       <artifactId>hadoop-aws</artifactId>
       <optional>false</optional>
@@ -46,6 +58,11 @@
     <dependency>
       <groupId>org.apache.hadoop</groupId>
       <artifactId>hadoop-azure</artifactId>
+      <optional>false</optional>
+    </dependency>
+    <dependency>
+      <groupId>com.github.jsqlparser</groupId>
+      <artifactId>jsqlparser</artifactId>
       <optional>false</optional>
     </dependency>
     <dependency>

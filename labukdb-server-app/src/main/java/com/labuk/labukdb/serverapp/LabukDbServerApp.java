@@ -54,6 +54,15 @@ import java.util.concurrent.TimeUnit;
  * two-step close {@code FlightIntegrationTest}'s own teardown already uses
  * to close this gap in tests, now applied to the real server and proven
  * against real concurrent load by {@code LabukDbServerAppShutdownTest}.
+ *
+ * <b>Bug table #15: serves {@link MaintenanceFlightProducer}, not the
+ * plain {@link LabukDbFlightProducer}.</b> This binary already bundles
+ * what the base producer leaves optional (see the {@code hadoop-aws}/
+ * {@code hadoop-azure} reasoning in this module's own {@code pom.xml}),
+ * so it bundles real {@code DoAction} table maintenance and MERGE-over-
+ * {@code DoPut} by the same "batteries included" reasoning, rather than
+ * every embedder needing to subclass the producer itself the way {@code
+ * labuk-library}'s own bridge originally had to.
  */
 public final class LabukDbServerApp {
 
@@ -68,7 +77,7 @@ public final class LabukDbServerApp {
         Thread mainThread = Thread.currentThread();
 
         try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-            LabukDbFlightProducer producer = new LabukDbFlightProducer(allocator);
+            LabukDbFlightProducer producer = new MaintenanceFlightProducer(allocator);
             ExecutorService grpcExecutor = Executors.newCachedThreadPool();
 
             try (FlightServer server = startServer(allocator, host, port, grpcExecutor, producer)) {
