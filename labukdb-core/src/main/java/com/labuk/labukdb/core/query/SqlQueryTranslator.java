@@ -440,7 +440,7 @@ public final class SqlQueryTranslator {
         return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
                 shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
                 shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(),
-                null, null, shape.distinct());
+                null, null, shape.distinct(), shape.having());
     }
 
     /**
@@ -500,12 +500,15 @@ public final class SqlQueryTranslator {
         if (shape.distinct()) {
             throw new IllegalArgumentException("DISTINCT on a derived table's outer query is not supported yet: " + outer);
         }
+        if (shape.having() != null) {
+            throw new IllegalArgumentException("HAVING on a derived table's outer query is not supported yet: " + outer);
+        }
         List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
                 ? shape.columns() : List.of();
 
         return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
                 shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(),
-                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null, null, false);
+                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null, null, false, null);
     }
 
     /**
@@ -575,6 +578,9 @@ public final class SqlQueryTranslator {
         if (inner.getDistinct() != null) {
             throw new IllegalArgumentException("DISTINCT inside a LATERAL subquery is not supported yet: " + lateralJoinNode);
         }
+        if (inner.getHaving() != null) {
+            throw new IllegalArgumentException("HAVING inside a LATERAL subquery is not supported yet: " + lateralJoinNode);
+        }
 
         String outerAlias = aliasOrName(baseTable);
         String innerAlias = lateral.getAlias().getName();
@@ -621,7 +627,7 @@ public final class SqlQueryTranslator {
 
         SqlQuery innerQuery = new SqlQuery(innerTable.getName(), innerAlias, innerColumns,
                 buildConjunctionPredicate(ownFilterConjuncts), List.of(), List.of(), innerOrderBy, innerLimit,
-                List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null, null, false);
+                List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null, null, false, null);
 
         Set<String> allAliases = Set.of(outerAlias, innerAlias);
         List<String> outerColumns = new ArrayList<>();
@@ -641,6 +647,9 @@ public final class SqlQueryTranslator {
         }
         if (outer.getDistinct() != null) {
             throw new IllegalArgumentException("DISTINCT combined with a LATERAL join is not supported yet: " + outer);
+        }
+        if (outer.getHaving() != null) {
+            throw new IllegalArgumentException("HAVING combined with a LATERAL join is not supported yet: " + outer);
         }
 
         Predicate outerPredicate = null;
@@ -682,7 +691,7 @@ public final class SqlQueryTranslator {
         SqlQuery.LateralJoin lateralJoinSpec = new SqlQuery.LateralJoin(outerAlias, innerQuery, correlationKeys, preserveOuterRows);
         return new SqlQuery(baseTable.getName(), outerAlias, outerColumns, outerPredicate, List.of(), List.of(),
                 outerOrderBy, outerLimit, List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(),
-                lateralJoinSpec, null, false);
+                lateralJoinSpec, null, false, null);
     }
 
     /** AND-flattens {@code expr} into {@code out}, same top-level-AND-only scope every other WHERE-splitting helper in this class shares. */
@@ -702,7 +711,7 @@ public final class SqlQueryTranslator {
                                    List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit,
                                    List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
                                    List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,
-                                   boolean distinct) {
+                                   boolean distinct, Predicate having) {
     }
 
     private static FlatQueryShape buildFlatShape(PlainSelect plainSelect) {
@@ -781,6 +790,9 @@ public final class SqlQueryTranslator {
             throw new IllegalArgumentException("A window function combined with GROUP BY is not supported yet: " + plainSelect);
         }
 
+        Predicate having = plainSelect.getHaving() == null ? null
+                : toHavingPredicate(plainSelect.getHaving(), aggregates, groupByColumns, null);
+
         List<SortKey> orderBy = new ArrayList<>();
         if (plainSelect.getOrderByElements() != null) {
             for (OrderByElement element : plainSelect.getOrderByElements()) {
@@ -798,7 +810,7 @@ public final class SqlQueryTranslator {
         }
 
         return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, computedColumns,
-                windowFunctions, groupingSets, groupingFunctions, plainSelect.getDistinct() != null);
+                windowFunctions, groupingSets, groupingFunctions, plainSelect.getDistinct() != null, having);
     }
 
     /** SQL engine, computed SELECT expressions increment 1: {@code +}/{@code -}/{@code *}/{@code /} only -- no scalar functions, no {@code CASE}, no string concatenation. */
@@ -983,13 +995,16 @@ public final class SqlQueryTranslator {
         if (shape.distinct()) {
             throw new IllegalArgumentException("DISTINCT on WITH RECURSIVE's outer query is not supported yet: " + outer);
         }
+        if (shape.having() != null) {
+            throw new IllegalArgumentException("HAVING on WITH RECURSIVE's outer query is not supported yet: " + outer);
+        }
         List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
                 ? shape.columns() : List.of();
 
         return new SqlQuery(null, cteAlias, effectiveColumns, shape.predicate(), shape.groupByColumns(),
                 shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
                 shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(),
-                null, recursiveCte, false);
+                null, recursiveCte, false, null);
     }
 
     /** {@code true} iff {@code plainSelect}'s own FROM or any JOIN's right side names {@code tableName}. */
@@ -1185,6 +1200,9 @@ public final class SqlQueryTranslator {
                     + "is not supported yet: " + plainSelect);
         }
 
+        Predicate having = plainSelect.getHaving() == null ? null
+                : toHavingPredicate(plainSelect.getHaving(), aggregates, groupByColumns, allAliases);
+
         List<SortKey> orderBy = new ArrayList<>();
         if (plainSelect.getOrderByElements() != null) {
             for (OrderByElement element : plainSelect.getOrderByElements()) {
@@ -1258,7 +1276,7 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
                 groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns, List.of(),
-                groupingSets, groupingFunctions, null, null, plainSelect.getDistinct() != null);
+                groupingSets, groupingFunctions, null, null, plainSelect.getDistinct() != null, having);
     }
 
     private static JoinType joinType(Join join) {
@@ -2148,6 +2166,151 @@ public final class SqlQueryTranslator {
             throw new IllegalArgumentException("Expected a plain column reference: " + expr);
         }
         return column.getColumnName();
+    }
+
+    /**
+     * {@code HAVING}'s own counterpart of {@link #toPredicate} -- same
+     * AND/OR/comparison/IN/LIKE shape, but each "column" side may
+     * instead be an aggregate function call (e.g. {@code SUM(amount) >
+     * 100}), resolved via {@link #havingColumnName}. {@code allAliases}
+     * is {@code null} for the plain, non-join path (bare column names,
+     * matching every other dual-path helper in this class); non-null
+     * for the join path, so a bare column reference gets the same
+     * table-qualification rule every other join-path column reference
+     * already enforces.
+     */
+    private static Predicate toHavingPredicate(Expression expr, List<AggregateSpec> aggregates,
+                                                 List<String> groupByColumns, Set<String> allAliases) {
+        if (expr instanceof ParenthesedExpressionList<?> grouped && grouped.size() == 1) {
+            return toHavingPredicate(grouped.get(0), aggregates, groupByColumns, allAliases);
+        }
+        if (expr instanceof AndExpression and) {
+            return Predicate.and(toHavingPredicate(and.getLeftExpression(), aggregates, groupByColumns, allAliases),
+                    toHavingPredicate(and.getRightExpression(), aggregates, groupByColumns, allAliases));
+        }
+        if (expr instanceof OrExpression or) {
+            return Predicate.or(toHavingPredicate(or.getLeftExpression(), aggregates, groupByColumns, allAliases),
+                    toHavingPredicate(or.getRightExpression(), aggregates, groupByColumns, allAliases));
+        }
+        if (expr instanceof InExpression in) {
+            if (in.isNot()) {
+                throw new IllegalArgumentException("NOT IN is not supported in HAVING (Predicate has no generic NOT)");
+            }
+            String column = havingColumnName(in.getLeftExpression(), aggregates, groupByColumns, allAliases);
+            if (!(in.getRightExpression() instanceof ExpressionList<?> list)) {
+                throw new IllegalArgumentException("IN requires a parenthesized literal list immediately "
+                        + "after it in HAVING, same as WHERE: " + in);
+            }
+            List<Comparable<?>> literals = new ArrayList<>();
+            for (Expression e : list) {
+                literals.add(literal(e));
+            }
+            return Predicate.in(column, literals);
+        }
+        if (expr instanceof LikeExpression like) {
+            if (like.isNot()) {
+                throw new IllegalArgumentException("NOT LIKE is not supported in HAVING (Predicate has no generic NOT)");
+            }
+            return Predicate.like(havingColumnName(like.getLeftExpression(), aggregates, groupByColumns, allAliases),
+                    (String) literal(like.getRightExpression()));
+        }
+        if (expr instanceof EqualsTo cmp) {
+            return havingComparison(cmp.getLeftExpression(), ComparisonOp.EQ, cmp.getRightExpression(), aggregates, groupByColumns, allAliases);
+        }
+        if (expr instanceof NotEqualsTo cmp) {
+            return havingComparison(cmp.getLeftExpression(), ComparisonOp.NEQ, cmp.getRightExpression(), aggregates, groupByColumns, allAliases);
+        }
+        if (expr instanceof GreaterThan cmp) {
+            return havingComparison(cmp.getLeftExpression(), ComparisonOp.GT, cmp.getRightExpression(), aggregates, groupByColumns, allAliases);
+        }
+        if (expr instanceof GreaterThanEquals cmp) {
+            return havingComparison(cmp.getLeftExpression(), ComparisonOp.GTE, cmp.getRightExpression(), aggregates, groupByColumns, allAliases);
+        }
+        if (expr instanceof MinorThan cmp) {
+            return havingComparison(cmp.getLeftExpression(), ComparisonOp.LT, cmp.getRightExpression(), aggregates, groupByColumns, allAliases);
+        }
+        if (expr instanceof MinorThanEquals cmp) {
+            return havingComparison(cmp.getLeftExpression(), ComparisonOp.LTE, cmp.getRightExpression(), aggregates, groupByColumns, allAliases);
+        }
+        throw new IllegalArgumentException("Unsupported HAVING expression (no NOT, no IS NULL, no subquery): " + expr);
+    }
+
+    private static Predicate havingComparison(Expression left, ComparisonOp op, Expression right,
+                                                 List<AggregateSpec> aggregates, List<String> groupByColumns, Set<String> allAliases) {
+        return Predicate.compare(havingColumnName(left, aggregates, groupByColumns, allAliases), op, literal(right));
+    }
+
+    /**
+     * Resolves one side of a {@code HAVING} comparison to the name it
+     * will actually have in the already-materialized aggregate output
+     * ({@code groupByColumns} ++ each {@code aggregates} entry's own
+     * {@code outputName()}) -- the same shape {@code
+     * execution.PredicateFilterOperator} reads by column name at
+     * execution time.
+     *
+     * <p>A bare {@link Column} is tried first against every aggregate's
+     * {@code outputName()} using its own unqualified name (an aggregate
+     * alias is never table-qualified, even in a join), then against
+     * {@code groupByColumns} (qualified when {@code allAliases} is
+     * non-null, matching every other join-path column reference).
+     *
+     * <p>A {@link Function} call (e.g. {@code SUM(amount)}) is matched
+     * against {@code aggregates} by function + column -- <b>only an
+     * aggregate already present in this query's own SELECT list can be
+     * referenced</b>; one that isn't (e.g. {@code HAVING COUNT(*) > 5}
+     * when {@code COUNT} isn't selected) is rejected with a clear error
+     * rather than silently computing an extra, hidden aggregate just for
+     * filtering -- deliberately narrower than general SQL, same "named,
+     * not silent" boundary convention this class already uses for
+     * {@code DISTINCT}/{@code GROUPING SETS} combos elsewhere.
+     */
+    private static String havingColumnName(Expression expr, List<AggregateSpec> aggregates,
+                                             List<String> groupByColumns, Set<String> allAliases) {
+        if (expr instanceof Function function) {
+            AggregateFunction aggFunction;
+            try {
+                aggFunction = AggregateFunction.valueOf(function.getName().toUpperCase());
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Unsupported aggregate function in HAVING '" + function.getName()
+                        + "' -- supported: SUM, COUNT, MIN, MAX, AVG");
+            }
+            ExpressionList<?> params = function.getParameters();
+            if (function.isAllColumns() || (params != null && params.size() == 1 && params.get(0) instanceof AllColumns)) {
+                throw new IllegalArgumentException(aggFunction + "(*) in HAVING is not supported, same as SELECT -- "
+                        + aggFunction + "(column) instead: " + function);
+            }
+            if (params == null || params.size() != 1 || !(params.get(0) instanceof Column column)) {
+                throw new IllegalArgumentException(aggFunction + " in HAVING requires exactly one plain column argument: " + function);
+            }
+            String resolvedColumn = allAliases == null ? column.getColumnName() : requireQualifiedColumnName(column, allAliases);
+            for (AggregateSpec spec : aggregates) {
+                if (spec.function() == aggFunction && spec.column().equalsIgnoreCase(resolvedColumn)) {
+                    return spec.outputName();
+                }
+            }
+            throw new IllegalArgumentException("HAVING references " + function + ", which is not one of this "
+                    + "query's own SELECT aggregates " + aggregates + " -- referencing an aggregate not already "
+                    + "in SELECT is not supported yet; add it to the SELECT list: " + function);
+        }
+        if (expr instanceof Column column) {
+            if (column.getTable() == null) {
+                String bareName = column.getColumnName();
+                for (AggregateSpec spec : aggregates) {
+                    if (spec.outputName().equalsIgnoreCase(bareName)) {
+                        return spec.outputName();
+                    }
+                }
+            }
+            String resolvedColumn = allAliases == null ? column.getColumnName() : requireQualifiedColumnName(column, allAliases);
+            for (String groupByColumn : groupByColumns) {
+                if (groupByColumn.equalsIgnoreCase(resolvedColumn)) {
+                    return groupByColumn;
+                }
+            }
+            throw new IllegalArgumentException("HAVING column '" + resolvedColumn + "' must be a GROUP BY column "
+                    + "or one of this query's own aggregate aliases: " + expr);
+        }
+        throw new IllegalArgumentException("HAVING only supports a GROUP BY column or an aggregate function call: " + expr);
     }
 
     private static Comparable<?> literal(Expression expr) {

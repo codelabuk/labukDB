@@ -216,17 +216,21 @@ final class QueryCommand {
                         ? resolved.aggregate().groupingSets() : List.of();
                 List<GroupingSpec> groupingFunctions = resolved.aggregate() != null
                         ? resolved.aggregate().groupingFunctions() : List.of();
-                // Window functions and DISTINCT both need the full, unsorted,
-                // unlimited combined result before their own transform runs:
-                // ranking/running values depend on every matching row (see
-                // WindowFunctionOperator's own javadoc for why), and DISTINCT
-                // must dedupe the final projected rows before ORDER BY/LIMIT
-                // apply (standard SQL order) -- deduping after a LIMIT would
-                // silently under-count. query.windowFunctions() is never
-                // combined with GROUP BY/aggregates (rejected at translation
-                // time), so groupByColumns/aggregates above are always empty
-                // here regardless.
-                boolean deferSortLimit = hasWindowFunctions || distinct;
+                // Window functions, DISTINCT, and HAVING all need the full,
+                // unsorted, unlimited combined result before their own
+                // transform runs: ranking/running values depend on every
+                // matching row (see WindowFunctionOperator's own javadoc for
+                // why), DISTINCT must dedupe the final projected rows before
+                // ORDER BY/LIMIT apply (standard SQL order) -- deduping after
+                // a LIMIT would silently under-count -- and HAVING must filter
+                // groups before ORDER BY/LIMIT too, for the same reason (a
+                // LIMIT applied first, inside CombinedQueryExecutor, could
+                // keep only groups HAVING was about to filter out anyway,
+                // silently returning fewer rows than the correct result).
+                // query.windowFunctions() is never combined with GROUP BY/
+                // aggregates (rejected at translation time), so groupByColumns/
+                // aggregates above are always empty here regardless.
+                boolean deferSortLimit = hasWindowFunctions || distinct || query.having() != null;
                 List<SortKey> sortKeys = deferSortLimit ? List.of()
                         : resolved.sort() != null ? resolved.sort().sortKeys() : List.of();
                 long limitValue = deferSortLimit ? -1
@@ -239,6 +243,31 @@ final class QueryCommand {
                             ? new ComputedColumnOperator().project(combined, query.columns(), query.computedColumns(), allocator)
                             : combined;
                     try {
+                        if (query.having() != null) {
+                            // HAVING filters the already-aggregated rows (groupByColumns
+                            // ++ aggregate outputs), before DISTINCT/ORDER BY/LIMIT
+                            // (standard SQL order) -- never combined with computed
+                            // columns or window functions (translation-time rejection),
+                            // so `result` here is always just `combined` itself.
+                            VectorSchemaRoot filtered = new PredicateFilterOperator().filter(result, query.having(), allocator);
+                            if (result != combined) {
+                                result.close();
+                            }
+                            result = filtered;
+                            // DISTINCT isn't combined with HAVING here (mutually
+                            // exclusive at this point would be wrong -- they DO
+                            // compose, see SqlQuery.having's own javadoc), but when
+                            // it's absent, ORDER BY/LIMIT was deferred above and has
+                            // nowhere else left to apply -- the DISTINCT block below
+                            // handles it instead when DISTINCT is present, running on
+                            // this already-HAVING-filtered result in turn.
+                            if (!distinct && (!query.orderBy().isEmpty() || query.limit() >= 0)) {
+                                VectorSchemaRoot sorted = new SortLimitOperator()
+                                        .sortAndLimit(filtered, query.orderBy(), query.limit(), allocator);
+                                filtered.close();
+                                result = sorted;
+                            }
+                        }
                         if (hasWindowFunctions) {
                             VectorSchemaRoot windowed = new WindowFunctionOperator()
                                     .apply(result, query.columns(), query.windowFunctions(), allocator);
@@ -367,7 +396,7 @@ final class QueryCommand {
                 query.groupByColumns(), query.aggregates(), query.orderBy(), query.limit(), newJoins,
                 query.scalarSubqueries(), query.derivedFrom(), query.computedColumns(), query.windowFunctions(),
                 query.groupingSets(), query.groupingFunctions(), query.lateralJoin(), query.recursiveCte(),
-                query.distinct());
+                query.distinct(), query.having());
     }
 
     /**
@@ -446,6 +475,7 @@ final class QueryCommand {
         List<ComputedColumnSpec> finalComputedColumns = query.computedColumns();
         List<List<String>> finalGroupingSets = query.groupingSets();
         List<GroupingSpec> finalGroupingFunctions = query.groupingFunctions();
+        Predicate finalHaving = query.having();
         String finalBaseAlias = query.baseAlias();
         if (newSteps.isEmpty()) {
             // This query only took the alias-qualified, join-shaped
@@ -475,13 +505,14 @@ final class QueryCommand {
             finalGroupingFunctions = query.groupingFunctions().stream()
                     .map(g -> new GroupingSpec(stripAliases(g.columns()), g.outputName()))
                     .toList();
+            finalHaving = stripPredicate(query.having());
             finalBaseAlias = null;
         }
 
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
                 finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom(),
                 finalComputedColumns, query.windowFunctions(), finalGroupingSets, finalGroupingFunctions,
-                query.lateralJoin(), query.recursiveCte(), query.distinct()));
+                query.lateralJoin(), query.recursiveCte(), query.distinct(), finalHaving));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
@@ -502,6 +533,38 @@ final class QueryCommand {
     private static String stripAlias(String qualifiedName) {
         int dot = qualifiedName.indexOf('.');
         return dot < 0 ? qualifiedName : qualifiedName.substring(dot + 1);
+    }
+
+    /**
+     * Mirrors {@link #stripAliases} for a {@code HAVING} predicate's own
+     * column references -- same "this query fell back to the single-table
+     * path" boundary. Only a {@code HAVING} column matched against a
+     * {@code GROUP BY} column at translation time can ever carry a
+     * qualified name here (an aggregate-alias match is never qualified,
+     * same as {@code finalAggregates}' own {@code outputName} above) --
+     * stripping unconditionally is still correct either way, since
+     * {@link #stripAlias} is a no-op on an already-bare name.
+     */
+    private static Predicate stripPredicate(Predicate predicate) {
+        if (predicate == null) {
+            return null;
+        }
+        if (predicate instanceof Predicate.And and) {
+            return Predicate.and(and.children.stream().map(QueryCommand::stripPredicate).toArray(Predicate[]::new));
+        }
+        if (predicate instanceof Predicate.Or or) {
+            return Predicate.or(or.children.stream().map(QueryCommand::stripPredicate).toArray(Predicate[]::new));
+        }
+        if (predicate instanceof Predicate.Comparison cmp) {
+            return Predicate.compare(stripAlias(cmp.column), cmp.op, cmp.literal);
+        }
+        if (predicate instanceof Predicate.In in) {
+            return Predicate.in(stripAlias(in.column), in.literals);
+        }
+        if (predicate instanceof Predicate.Like like) {
+            return Predicate.like(stripAlias(like.column), like.pattern);
+        }
+        return predicate;
     }
 
     /**
@@ -539,6 +602,9 @@ final class QueryCommand {
         }
         if (innerQuery.distinct()) {
             throw new IllegalArgumentException("DISTINCT inside a scalar subquery is not supported yet: " + innerQuery.table());
+        }
+        if (innerQuery.having() != null) {
+            throw new IllegalArgumentException("HAVING inside a scalar subquery is not supported yet: " + innerQuery.table());
         }
         boolean singlePlainColumn = innerQuery.aggregates().isEmpty() && innerQuery.columns().size() == 1;
         boolean singleAggregate = innerQuery.aggregates().size() == 1 && innerQuery.columns().isEmpty();
@@ -771,6 +837,16 @@ final class QueryCommand {
                 current.close();
                 current = aggregated;
             }
+            if (query.having() != null) {
+                // HAVING filters the already-aggregated rows, before DISTINCT/
+                // ORDER BY/LIMIT (standard SQL order) -- only ever non-null here
+                // when execution.aggregate() != null (translation-time scope),
+                // so `current` is always the fresh AggregateOperator output above,
+                // never the wider pre-aggregate joined row.
+                VectorSchemaRoot filtered = new PredicateFilterOperator().filter(current, query.having(), allocator);
+                current.close();
+                current = filtered;
+            }
             // An aggregate's own output (groupByColumns ++ aggregate
             // outputs) is already the final shape -- same reasoning as
             // the single-table path, so this zero-copy trim (or, with a
@@ -942,6 +1018,13 @@ final class QueryCommand {
         // rejected with a clear error rather than silently dropped.
         if (query.distinct()) {
             throw new IllegalArgumentException("DISTINCT inside a UNION branch or a "
+                    + "derived table's inner query is not supported yet: " + query.table());
+        }
+        // Same narrower-than-parsing execution boundary as computedColumns/windowFunctions/
+        // distinct above: HAVING inside a UNION branch or a derived table's inner query is
+        // rejected with a clear error rather than silently dropped.
+        if (query.having() != null) {
+            throw new IllegalArgumentException("HAVING inside a UNION branch or a "
                     + "derived table's inner query is not supported yet: " + query.table());
         }
         if (!query.joins().isEmpty()) {
@@ -1257,7 +1340,7 @@ final class QueryCommand {
 
         SqlQuery outerMaterializationQuery = new SqlQuery(query.table(), null, List.copyOf(outerColumnsNeeded),
                 query.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                List.of(), List.of(), List.of(), List.of(), null, null, false);
+                List.of(), List.of(), List.of(), List.of(), null, null, false, null);
         Optional<VectorSchemaRoot> outerResult = materializeForUnion(outerMaterializationQuery, catalog, parsed, allocator);
         if (outerResult.isEmpty()) {
             System.out.println("0 row(s)");
@@ -1285,7 +1368,7 @@ final class QueryCommand {
             }
             SqlQuery innerMaterializationQuery = new SqlQuery(innerQuery.table(), null, List.copyOf(innerColumnsNeeded),
                     innerQuery.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                    List.of(), List.of(), List.of(), List.of(), null, null, false);
+                    List.of(), List.of(), List.of(), List.of(), null, null, false, null);
             Optional<VectorSchemaRoot> innerResult = materializeForUnion(innerMaterializationQuery, catalog, parsed, allocator);
             if (innerResult.isEmpty()) {
                 if (!lateral.preserveOuterRows()) {
@@ -1536,7 +1619,7 @@ final class QueryCommand {
         SqlQuery realSideQuery = new SqlQuery(realTableName, null, List.copyOf(realColumnsNeeded),
                 baseIsCte ? step.rightPredicate() : recursiveQuery.predicate(),
                 List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                List.of(), List.of(), List.of(), List.of(), null, null, false);
+                List.of(), List.of(), List.of(), List.of(), null, null, false, null);
         Optional<VectorSchemaRoot> realSideResult = materializeForUnion(realSideQuery, catalog, parsed, allocator);
         if (realSideResult.isEmpty()) {
             throw new IllegalArgumentException("WITH RECURSIVE's recursive branch where its real table '"

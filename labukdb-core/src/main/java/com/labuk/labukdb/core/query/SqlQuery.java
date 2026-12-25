@@ -166,6 +166,30 @@ import java.util.List;
  *              columns, applied after any {@code GROUP BY}/aggregate
  *              and before {@code ORDER BY}/{@code LIMIT} (standard SQL
  *              order) -- see {@code core.execution.RowDeduplicator}.
+ * @param having {@code HAVING <condition>} -- a post-aggregate filter,
+ *              {@code null} when absent. Real support (not silently
+ *              dropped, bug-table #3) is scoped to exactly the same two
+ *              shapes {@code distinct} above supports for the same
+ *              reason: the plain single-table path and the join path.
+ *              Rejected with a clear error at translation time for a
+ *              derived table's outer query, a {@code LATERAL} join,
+ *              {@code WITH RECURSIVE}'s outer query, a {@code UNION}
+ *              branch, or a scalar subquery. Every column reference
+ *              inside {@code having} is already resolved at translation
+ *              time to one of this query's own {@code groupByColumns}
+ *              entries or one of its {@code aggregates}' {@code
+ *              outputName}s -- an aggregate referenced in {@code HAVING}
+ *              that isn't already one of this query's own {@code
+ *              aggregates} (e.g. {@code HAVING COUNT(*) > 5} when
+ *              {@code COUNT} isn't in {@code SELECT}) is rejected at
+ *              translation time rather than computing an extra, hidden
+ *              aggregate just for filtering -- see {@code
+ *              SqlQueryTranslator#havingColumnName}'s own javadoc.
+ *              Applied by {@code core.execution.PredicateFilterOperator}
+ *              against the already-materialized aggregate output,
+ *              immediately after {@code GROUP BY}/aggregate computation
+ *              and before {@code distinct}/{@code ORDER BY}/{@code
+ *              LIMIT} (standard SQL order).
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
@@ -173,7 +197,7 @@ public record SqlQuery(String table, String baseAlias, List<String> columns, Pre
                         List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom,
                         List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
                         List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,
-                        LateralJoin lateralJoin, RecursiveCte recursiveCte, boolean distinct) {
+                        LateralJoin lateralJoin, RecursiveCte recursiveCte, boolean distinct, Predicate having) {
 
     /**
      * One step of a left-deep join chain: joins the table/alias
