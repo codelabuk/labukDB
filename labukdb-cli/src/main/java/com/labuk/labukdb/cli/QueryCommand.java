@@ -713,21 +713,31 @@ final class QueryCommand {
      * HashJoinOperator}'s own javadoc for why that stays decoupled from this
      * costing.
      *
-     * <b>Empty-table short-circuit, and its one known narrow gap:</b> any
-     * table with zero surviving files prints "0 row(s)" unconditionally,
-     * matching {@code INNER}'s always-correct behavior. For {@code LEFT}/
-     * {@code FULL}, this is technically incomplete — a *wholly empty*
-     * non-preserved table should still null-pad every preserved row rather
-     * than produce zero rows. Not fixed here: {@code CombinedQueryExecutor}
-     * returns {@code null} for zero files (confirmed by reading it), since
-     * it has no file to read a schema from and nothing else here carries
-     * one — synthesizing a correctly-typed empty root without that would
-     * need new schema-sourcing plumbing, out of scope for this phase. This
-     * is narrow and distinct from the *common* unmatched-row case (a table
+     * <b>Empty-table handling (bug table #4), and its one remaining named
+     * gap:</b> a table with zero surviving files has no real {@link
+     * VectorSchemaRoot} at all ({@code CombinedQueryExecutor.execute}
+     * returns {@code null} — no file to read a schema from). What that
+     * means is decided per step, by type, via {@link
+     * #handleEmptyRightSide} — NOT a blanket "0 row(s)" for the whole
+     * chain, which used to be wrong for {@code ANTI}/{@code NOT_IN} (an
+     * empty subquery for {@code NOT EXISTS} must return every row, not
+     * zero — the originally-reported case) and for {@code LEFT}/{@code
+     * RIGHT}/{@code FULL}. {@code ANTI}/{@code NOT_IN} and {@code SEMI}
+     * are now fully, correctly handled (their own output schema never
+     * needs the fileless table's columns — see that method's own
+     * javadoc). {@code INNER} keeps the correct "0 row(s)" short-circuit
+     * when safe (no later step could resurrect a row from zero
+     * accumulated rows) and rejects the narrow compound case where that
+     * safety doesn't hold. {@code LEFT}/{@code RIGHT}/{@code FULL}
+     * against a table with zero files are rejected with a clear error —
+     * synthesizing a correctly-typed empty root to null-pad with would
+     * need new schema-sourcing plumbing this item doesn't build, so it's
+     * a named "not supported yet," not a silent wrong answer. All of
+     * this is distinct from the *common* unmatched-row case (a table
      * with >=1 file whose rows simply don't match the join key), which
      * {@code HashJoinOperator} already handles correctly as a natural
      * consequence of its own zero-match loop bounds — that's the normal
-     * path this short-circuit does NOT affect.
+     * path none of this affects.
      *
      * Optional {@code GROUP BY}/aggregates/{@code ORDER BY}/{@code LIMIT}
      * on top of the joined result reuse the exact same {@code
@@ -761,6 +771,121 @@ final class QueryCommand {
                 .toList();
     }
 
+    /**
+     * Bug table #4: decides what one join step's empty-files right-hand
+     * table (zero surviving files, so no real {@link VectorSchemaRoot}
+     * exists for it at all -- {@code newTableRoot} is {@code null}, since
+     * {@code CombinedQueryExecutor.execute} returns {@code null} for zero
+     * files) means for {@code current}, instead of a blanket "0 row(s)"
+     * for the whole chain regardless of join type (wrong for {@code LEFT}/
+     * {@code RIGHT}/{@code FULL}, and wrong for {@code ANTI}/{@code
+     * NOT_IN} specifically -- the originally-reported case, an empty
+     * subquery for {@code NOT EXISTS}). The caller's own precondition
+     * ({@code step.table().files().isEmpty()}) is not re-checked here.
+     *
+     * <p>{@code ANTI}/{@code NOT_IN}: every accumulated row has "no
+     * match" against a build side with zero rows -- confirmed against
+     * {@code HashJoinOperator}'s own build loop: an empty build side
+     * leaves every index empty and {@code buildHasNullKey} {@code
+     * false}, so {@code NOT_IN} behaves exactly like {@code ANTI} here
+     * too. {@code current} is returned completely unchanged, observably
+     * identical to actually running {@code HashJoinOperator} against an
+     * empty (but correctly typed) build-side root, without needing one.
+     *
+     * <p>{@code SEMI}: same "no match" reasoning, but {@code SEMI}'s own
+     * output schema is already just the probe side's own columns (no
+     * right-side columns ever appear -- confirmed by reading {@code
+     * HashJoinOperator}'s own output-schema construction), so an empty
+     * {@code SEMI} result is synthesized directly from {@code current}'s
+     * own schema with zero rows -- no need to know anything about the
+     * (fileless) right table at all, also a complete, caveat-free fix.
+     *
+     * <p>{@code INNER}: its own output schema DOES include the right
+     * table's columns (even for zero rows), which isn't known here --
+     * genuinely out of scope without new schema-sourcing plumbing (see
+     * this class's own javadoc above {@link #runSqlJoin}). Safe to keep
+     * the existing, correct "0 row(s)" short-circuit ONLY when no later
+     * step in the chain is {@code RIGHT}/{@code FULL} (nothing downstream
+     * could possibly resurrect a row from zero accumulated rows) --
+     * rejected with a clear error instead when one is, rather than
+     * silently under-reporting.
+     *
+     * <p>{@code LEFT}/{@code RIGHT}/{@code FULL}: would need to null-pad
+     * every surviving row using this table's own schema -- out of scope
+     * for the same reason as {@code INNER}'s compound case, but
+     * unconditionally so (no "later step" escape available here -- the
+     * very next line of output already needs that schema).
+     *
+     * @return the (possibly replaced) {@code current}, still carrying
+     *         {@code current}'s own column names verbatim -- the caller
+     *         still owes it the same alias-qualification pass a real
+     *         {@code HashJoinOperator} call would have applied (see
+     *         {@link #qualifyColumns}), since none of the branches here
+     *         run one -- or {@code null} to signal "the final result is
+     *         0 rows, stop and report that right now" to the caller.
+     */
+    private static VectorSchemaRoot handleEmptyRightSide(JoinExecution.Step step, SqlQuery.JoinStep sqlStep,
+                                                            List<JoinExecution.Step> laterSteps,
+                                                            VectorSchemaRoot current, BufferAllocator allocator) {
+        JoinType type = step.type();
+        if (type == JoinType.ANTI || type == JoinType.NOT_IN) {
+            return current;
+        }
+        if (type == JoinType.SEMI) {
+            VectorSchemaRoot empty = VectorSchemaRoot.create(current.getSchema(), allocator);
+            empty.allocateNew();
+            empty.setRowCount(0);
+            current.close();
+            return empty;
+        }
+        if (type == JoinType.INNER) {
+            boolean laterStepCanSynthesize = laterSteps.stream()
+                    .anyMatch(s -> s.type() == JoinType.RIGHT || s.type() == JoinType.FULL);
+            if (!laterStepCanSynthesize) {
+                return null;
+            }
+            throw new IllegalArgumentException("An INNER JOIN against '" + sqlStep.rightTable() + "' (zero matching "
+                    + "files) followed later by a RIGHT/FULL JOIN is not supported yet -- the later step could "
+                    + "still need to synthesize rows from zero accumulated rows, which needs this table's own "
+                    + "schema to null-pad with, and there's no file left to source it from: " + sqlStep.rightAlias());
+        }
+        throw new IllegalArgumentException("A " + type + " JOIN against '" + sqlStep.rightTable() + "', a table with "
+                + "zero matching files, is not supported yet (would need to null-pad every row using that "
+                + "table's own schema, with no file left to source it from): " + sqlStep.rightAlias());
+    }
+
+    /**
+     * Mirrors {@code HashJoinOperator}'s own private {@code renamed(Field,
+     * String)} -- every real join step alias-qualifies its probe side's
+     * columns as part of building its output schema, but {@link
+     * #handleEmptyRightSide}'s branches never call {@code
+     * HashJoinOperator} at all, so the caller applies this copy itself
+     * whenever the step being skipped is the chain's first one (the only
+     * case where {@code current}'s columns are still bare). {@code
+     * copyFromSafe} is the same generic, type-agnostic cross-vector copy
+     * {@link PredicateFilterOperator#filter} already uses -- correct for
+     * every Arrow type without a per-type switch, and correct for zero
+     * rows (the inner loop just never runs).
+     */
+    private static VectorSchemaRoot qualifyColumns(VectorSchemaRoot source, String alias, BufferAllocator allocator) {
+        List<Field> renamedFields = new ArrayList<>();
+        for (Field field : source.getSchema().getFields()) {
+            renamedFields.add(new Field(alias + "." + field.getName(), field.getFieldType(), field.getChildren()));
+        }
+        VectorSchemaRoot result = VectorSchemaRoot.create(new Schema(renamedFields), allocator);
+        result.allocateNew();
+        List<FieldVector> sourceVectors = source.getFieldVectors();
+        List<FieldVector> resultVectors = result.getFieldVectors();
+        int rowCount = source.getRowCount();
+        for (int c = 0; c < sourceVectors.size(); c++) {
+            for (int r = 0; r < rowCount; r++) {
+                resultVectors.get(c).copyFromSafe(r, r, sourceVectors.get(c));
+            }
+        }
+        result.setRowCount(rowCount);
+        return result;
+    }
+
     private static void runSqlJoin(SqlQuery query, LogicalPlan plan, TableCatalog catalog, CliArgs parsed,
                                      BufferAllocator allocator) throws Exception {
         List<ResolvedTable> tables = new ArrayList<>();
@@ -786,9 +911,15 @@ final class QueryCommand {
         }
         System.out.println();
 
-        boolean anyEmpty = execution.base().files().isEmpty()
-                || execution.steps().stream().anyMatch(s -> s.table().files().isEmpty());
-        if (anyEmpty) {
+        if (execution.base().files().isEmpty()) {
+            boolean anyStepCanSynthesizeFromEmptyBase = execution.steps().stream()
+                    .anyMatch(s -> s.type() == JoinType.RIGHT || s.type() == JoinType.FULL);
+            if (anyStepCanSynthesizeFromEmptyBase) {
+                throw new IllegalArgumentException("A RIGHT/FULL JOIN whose base table ('" + query.table()
+                        + "') has zero matching files is not supported yet (would need to null-pad every row "
+                        + "of the joined table using the base table's own schema, with no file left to source "
+                        + "it from): " + query.table());
+            }
             System.out.println("0 row(s)");
             return;
         }
@@ -807,6 +938,26 @@ final class QueryCommand {
                 SqlQuery.JoinStep sqlStep = query.joins().get(i);
                 VectorSchemaRoot newTableRoot = materialized.get(i + 1);
                 materialized.set(i + 1, null); // consumed regardless of what happens below
+
+                if (step.table().files().isEmpty()) {
+                    // newTableRoot is null here -- CombinedQueryExecutor
+                    // returns null for zero files, nothing to close.
+                    VectorSchemaRoot replaced = handleEmptyRightSide(step, sqlStep,
+                            execution.steps().subList(i + 1, execution.steps().size()), current, allocator);
+                    if (replaced == null) {
+                        System.out.println("0 row(s)");
+                        return;
+                    }
+                    if (currentAlias != null) {
+                        VectorSchemaRoot qualified = qualifyColumns(replaced, currentAlias, allocator);
+                        replaced.close();
+                        current = qualified;
+                    } else {
+                        current = replaced;
+                    }
+                    currentAlias = null; // every later step's accumulated side is already alias-qualified
+                    continue;
+                }
 
                 try {
                     boolean buildFromLeft = step.type() == JoinType.INNER
@@ -1070,9 +1221,15 @@ final class QueryCommand {
                 tables.stream().map(ResolvedTable::dataFileRoot).toList(),
                 parsed.version, parsed.asOf);
 
-        boolean anyEmpty = execution.base().files().isEmpty()
-                || execution.steps().stream().anyMatch(s -> s.table().files().isEmpty());
-        if (anyEmpty) {
+        if (execution.base().files().isEmpty()) {
+            boolean anyStepCanSynthesizeFromEmptyBase = execution.steps().stream()
+                    .anyMatch(s -> s.type() == JoinType.RIGHT || s.type() == JoinType.FULL);
+            if (anyStepCanSynthesizeFromEmptyBase) {
+                throw new IllegalArgumentException("A RIGHT/FULL JOIN whose base table ('" + query.table()
+                        + "') has zero matching files is not supported yet (would need to null-pad every row "
+                        + "of the joined table using the base table's own schema, with no file left to source "
+                        + "it from): " + query.table());
+            }
             return Optional.empty();
         }
 
@@ -1090,6 +1247,25 @@ final class QueryCommand {
                 SqlQuery.JoinStep sqlStep = query.joins().get(i);
                 VectorSchemaRoot newTableRoot = materialized.get(i + 1);
                 materialized.set(i + 1, null); // consumed regardless of what happens below
+
+                if (step.table().files().isEmpty()) {
+                    // newTableRoot is null here -- CombinedQueryExecutor
+                    // returns null for zero files, nothing to close.
+                    VectorSchemaRoot replaced = handleEmptyRightSide(step, sqlStep,
+                            execution.steps().subList(i + 1, execution.steps().size()), current, allocator);
+                    if (replaced == null) {
+                        return Optional.empty();
+                    }
+                    if (currentAlias != null) {
+                        VectorSchemaRoot qualified = qualifyColumns(replaced, currentAlias, allocator);
+                        replaced.close();
+                        current = qualified;
+                    } else {
+                        current = replaced;
+                    }
+                    currentAlias = null; // every later step's accumulated side is already alias-qualified
+                    continue;
+                }
 
                 try {
                     boolean buildFromLeft = step.type() == JoinType.INNER
