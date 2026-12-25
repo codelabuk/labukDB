@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.labuk.labukdb.core.encode.ArrowToParquetWriter;
 import com.labuk.labukdb.core.encode.FileStatsCollector;
 import com.labuk.labukdb.core.log.action.AddFile;
+import com.labuk.labukdb.core.log.action.CommitInfoAction;
 import com.labuk.labukdb.core.log.action.RemoveFile;
 import com.labuk.labukdb.core.log.action.SingleAction;
 import com.labuk.labukdb.core.storage.RemoteWriteSafetyWarning;
@@ -152,7 +153,9 @@ public final class CommitWriter {
         // appends never conflict at the data level, only at who gets
         // which version number. No per-attempt check needed here, unlike
         // replaceFiles below.
-        return commitWithRetry(current -> List.of(SingleAction.ofAdd(addFile)));
+        return commitWithRetry(current -> List.of(
+                SingleAction.ofCommitInfo(new CommitInfoAction(System.currentTimeMillis(), "WRITE")),
+                SingleAction.ofAdd(addFile)));
     }
 
     /**
@@ -228,6 +231,13 @@ public final class CommitWriter {
                 }
             }
             List<SingleAction> actions = new ArrayList<>();
+            // OPTIMIZE for compaction (dataChange=false), MERGE for a
+            // key-level merge/upsert (dataChange=true) -- replaceFiles'
+            // own two call sites (Compactor/TableMerger) line up exactly
+            // with that distinction already, so no separate parameter is
+            // needed to name the operation accurately.
+            actions.add(SingleAction.ofCommitInfo(new CommitInfoAction(
+                    System.currentTimeMillis(), dataChange ? "MERGE" : "OPTIMIZE")));
             for (AddFile removed : filesToRemove) {
                 actions.add(SingleAction.ofRemove(new RemoveFile(removed.getPath(), System.currentTimeMillis(), false)));
             }

@@ -131,6 +131,28 @@ any query that can't be answered file-by-file needs, since a `GROUP BY`,
 a global `ORDER BY ... LIMIT`, and a join all need to see every
 surviving row before producing a result).
 
+`SortLimitOperator` handles a global `ORDER BY`/`LIMIT` entirely
+in memory; `CombinedQueryExecutor` switches to `SpillableSortExecutor`
+instead once a query's surviving file count exceeds
+`SpillableSortExecutor.MIN_FILES_FOR_SPILL` (4) — each file is sorted
+and (if a `LIMIT` is given) truncated independently, then the resulting
+sorted runs are combined via a genuine streaming k-way merge bounded to
+roughly `MERGE_FAN_IN (8) * streamChunkRows` rows of peak memory,
+regardless of total data size (see bug table #13 for the full history
+of that merge's design, including a non-streaming approach that was
+built, found mathematically insufficient, and replaced). **Named
+trade-off (bug table #14), not hidden**: the spill decision is file
+*count*, not actual data size — a handful of unusually large files
+(each well past what one file's own in-memory sort can comfortably
+hold) won't spill today, while many small files spill even though their
+combined size might easily fit in memory. File count was cheap to check
+without opening anything; a size-based trigger would need either file
+metadata size or upfront stats, neither consulted for this decision
+today — a real, scoped improvement for later, not a correctness issue
+(a non-spilled sort of genuinely too much data risks an `OutOfMemoryException`
+under extreme skew, same risk every in-memory sort has, not something
+this engine newly introduces).
+
 **`format/`** — the `TableFormat` interface (`latest()`/`atVersion()`/
 `atTimestamp()`, returning a normalized snapshot) that both
 `DeltaTableFormat` and `IcebergTableFormat` implement, plus

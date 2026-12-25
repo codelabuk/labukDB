@@ -2,6 +2,7 @@ package com.labuk.labukdb.core.log;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.labuk.labukdb.core.encode.ArrowToDeltaSchema;
+import com.labuk.labukdb.core.log.action.CommitInfoAction;
 import com.labuk.labukdb.core.log.action.MetadataAction;
 import com.labuk.labukdb.core.log.action.ProtocolAction;
 import com.labuk.labukdb.core.log.action.SingleAction;
@@ -61,7 +62,14 @@ public final class TableCreator {
                 System.currentTimeMillis());
         ProtocolAction protocol = new ProtocolAction(1, 2);
 
+        // commitInfo first -- matches the ordering real Spark-written CREATE
+        // TABLE commits use, and every hand-written test fixture in this
+        // codebase already followed before any of them existed for real
+        // (bug table #10); read-side parsing doesn't care about line order.
+        CommitInfoAction commitInfo = new CommitInfoAction(System.currentTimeMillis(), "CREATE TABLE");
+
         StringBuilder commit = new StringBuilder();
+        commit.append(MAPPER.writeValueAsString(SingleAction.ofCommitInfo(commitInfo))).append('\n');
         commit.append(MAPPER.writeValueAsString(SingleAction.ofProtocol(protocol))).append('\n');
         commit.append(MAPPER.writeValueAsString(SingleAction.ofMetaData(metaData))).append('\n');
 

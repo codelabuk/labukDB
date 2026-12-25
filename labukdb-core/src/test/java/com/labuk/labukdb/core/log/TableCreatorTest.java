@@ -1,5 +1,6 @@
 package com.labuk.labukdb.core.log;
 
+import com.labuk.labukdb.core.log.action.SingleAction;
 import com.labuk.labukdb.core.storage.TableLocation;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -82,5 +83,24 @@ class TableCreatorTest {
         Snapshot after = new SnapshotManager(tableRoot).latest();
         assertEquals(1, after.getVersion());
         assertEquals(1, after.getActiveFileCount());
+    }
+
+    /** Bug table #10: the version-0 commit now carries a real commitInfo action, not none at all. */
+    @Test
+    void createTable_writesARealCommitInfoAction(@TempDir Path tableRoot) throws Exception {
+        TableLocation location = TableLocation.forLocal(tableRoot);
+        long beforeMillis = System.currentTimeMillis();
+        new TableCreator().createTable(location, buildSchema(), List.of(), null);
+        long afterMillis = System.currentTimeMillis();
+
+        List<SingleAction> actions = new CommitLogReader().read(
+                tableRoot.resolve("_delta_log").resolve(CommitFileNames.jsonFileName(0)));
+        SingleAction commitInfoAction = actions.stream().filter(a -> a.getCommitInfo() != null).findFirst()
+                .orElseThrow(() -> new AssertionError("createTable's own commit must carry a commitInfo action"));
+
+        assertEquals("CREATE TABLE", commitInfoAction.getCommitInfo().getOperation());
+        long timestamp = commitInfoAction.getCommitInfo().getTimestamp();
+        assertTrue(timestamp >= beforeMillis && timestamp <= afterMillis,
+                "commitInfo's timestamp must reflect when this commit actually happened: " + timestamp);
     }
 }

@@ -2,6 +2,7 @@ package com.labuk.labukdb.core.log;
 
 import com.labuk.labukdb.core.decode.ParquetToArrowReader;
 import com.labuk.labukdb.core.log.action.AddFile;
+import com.labuk.labukdb.core.log.action.SingleAction;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
@@ -270,5 +271,101 @@ class CommitWriterTest {
                         "one of the files to compact was already removed by a concurrent commit -- must not retry blindly");
             }
         }
+    }
+
+    /** Bug table #10: every real commit this class writes now carries a real commitInfo action, not none at all. */
+    @Test
+    void appendBatch_writesARealCommitInfoAction(@TempDir Path tableRoot) throws Exception {
+        writeInitialCommit(tableRoot, List.of());
+        long beforeMillis = System.currentTimeMillis();
+
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = buildBatch(allocator, new String[] {"a"}, new long[] {1})) {
+            new CommitWriter(tableRoot).appendBatch(batch, Map.of());
+        }
+        long afterMillis = System.currentTimeMillis();
+
+        List<SingleAction> actions = new CommitLogReader().read(
+                tableRoot.resolve("_delta_log").resolve(CommitFileNames.jsonFileName(1)));
+        SingleAction commitInfoAction = actions.stream().filter(a -> a.getCommitInfo() != null).findFirst()
+                .orElseThrow(() -> new AssertionError("appendBatch's own commit must carry a commitInfo action"));
+
+        assertEquals("WRITE", commitInfoAction.getCommitInfo().getOperation());
+        long timestamp = commitInfoAction.getCommitInfo().getTimestamp();
+        assertTrue(timestamp >= beforeMillis && timestamp <= afterMillis,
+                "commitInfo's timestamp must reflect when this commit actually happened: " + timestamp);
+    }
+
+    @Test
+    void replaceFiles_dataChangeFalse_writesOptimizeCommitInfo(@TempDir Path tableRoot) throws Exception {
+        writeInitialCommit(tableRoot, List.of());
+
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+            CommitWriter writer = new CommitWriter(tableRoot);
+            long firstVersion;
+            try (VectorSchemaRoot b1 = buildBatch(allocator, new String[] {"a"}, new long[] {1})) {
+                firstVersion = writer.appendBatch(b1, Map.of());
+            }
+            Snapshot afterAppend = new SnapshotManager(tableRoot).latest();
+            List<AddFile> filesToReplace = new ArrayList<>(afterAppend.getActiveFiles());
+
+            try (VectorSchemaRoot replacement = buildBatch(allocator, new String[] {"a"}, new long[] {1})) {
+                writer.replaceFiles(filesToReplace, replacement, Map.of(), false);
+            }
+
+            List<SingleAction> actions = new CommitLogReader().read(
+                    tableRoot.resolve("_delta_log").resolve(CommitFileNames.jsonFileName(firstVersion + 1)));
+            SingleAction commitInfoAction = actions.stream().filter(a -> a.getCommitInfo() != null).findFirst()
+                    .orElseThrow(() -> new AssertionError("replaceFiles' own commit must carry a commitInfo action"));
+            assertEquals("OPTIMIZE", commitInfoAction.getCommitInfo().getOperation(),
+                    "dataChange=false (Compactor's own call shape) must be named OPTIMIZE, not MERGE");
+        }
+    }
+
+    @Test
+    void replaceFiles_dataChangeTrue_writesMergeCommitInfo(@TempDir Path tableRoot) throws Exception {
+        writeInitialCommit(tableRoot, List.of());
+
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+            CommitWriter writer = new CommitWriter(tableRoot);
+            long firstVersion;
+            try (VectorSchemaRoot b1 = buildBatch(allocator, new String[] {"a"}, new long[] {1})) {
+                firstVersion = writer.appendBatch(b1, Map.of());
+            }
+            Snapshot afterAppend = new SnapshotManager(tableRoot).latest();
+            List<AddFile> filesToReplace = new ArrayList<>(afterAppend.getActiveFiles());
+
+            try (VectorSchemaRoot replacement = buildBatch(allocator, new String[] {"a"}, new long[] {2})) {
+                writer.replaceFiles(filesToReplace, replacement, Map.of(), true);
+            }
+
+            List<SingleAction> actions = new CommitLogReader().read(
+                    tableRoot.resolve("_delta_log").resolve(CommitFileNames.jsonFileName(firstVersion + 1)));
+            SingleAction commitInfoAction = actions.stream().filter(a -> a.getCommitInfo() != null).findFirst()
+                    .orElseThrow(() -> new AssertionError("replaceFiles' own commit must carry a commitInfo action"));
+            assertEquals("MERGE", commitInfoAction.getCommitInfo().getOperation(),
+                    "dataChange=true (TableMerger's own call shape) must be named MERGE, not OPTIMIZE");
+        }
+    }
+
+    /** The real fidelity this closes: SnapshotManager.atTimestamp now resolves against a labukDB-written commit's own real intent-timestamp, not that commit file's storage modification time. */
+    @Test
+    void appendBatch_atTimestampResolvesUsingTheRealCommitInfoTimestamp(@TempDir Path tableRoot) throws Exception {
+        writeInitialCommit(tableRoot, List.of());
+
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot batch = buildBatch(allocator, new String[] {"a"}, new long[] {1})) {
+            new CommitWriter(tableRoot).appendBatch(batch, Map.of());
+        }
+
+        List<SingleAction> actions = new CommitLogReader().read(
+                tableRoot.resolve("_delta_log").resolve(CommitFileNames.jsonFileName(1)));
+        long realTimestamp = actions.stream().filter(a -> a.getCommitInfo() != null).findFirst().orElseThrow()
+                .getCommitInfo().getTimestamp();
+
+        SnapshotManager manager = new SnapshotManager(tableRoot);
+        assertEquals(1, manager.atTimestamp(java.time.Instant.ofEpochMilli(realTimestamp)).getVersion());
+        assertEquals(0, manager.atTimestamp(java.time.Instant.ofEpochMilli(realTimestamp - 1)).getVersion(),
+                "one millisecond before the real commit intent timestamp must still resolve to the prior version");
     }
 }

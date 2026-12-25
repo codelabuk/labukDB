@@ -60,6 +60,12 @@ public class SingleAction {
         return a;
     }
 
+    public static SingleAction ofCommitInfo(CommitInfoAction commitInfo) {
+        SingleAction a = new SingleAction();
+        a.commitInfo = commitInfo;
+        return a;
+    }
+
     public AddFile getAdd() {
         return add;
     }

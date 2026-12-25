@@ -234,7 +234,11 @@ is there if a query needs it, with its own, sometimes narrower, rules.
   `LIKE` — exactly `Predicate`'s own capability.
 - Aggregate functions: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` — an aggregate
   `SELECT` item **requires an alias** (`COUNT(amount) AS cnt`, not bare
-  `COUNT(amount)`).
+  `COUNT(amount)`). `SUM`/`AVG` always return a `DOUBLE`, even summing a
+  whole-number integer column (`SUM(amount)` over `1, 2, 3` prints `6.0`,
+  not `6`) — a deliberate "always promote to double" convention, not
+  input-dependent the way some engines' `SUM` is. `MIN`/`MAX` keep the
+  input column's own type unchanged; `COUNT` is always an integer.
 - A computed `SELECT` expression (`amount + tax AS total`) — arithmetic
   only (`+`/`-`/`*`/`/`, recursively nested, e.g. `(amount + tax) * 2`)
   over plain columns and numeric literals, always evaluated as `DOUBLE`.
@@ -298,7 +302,13 @@ is there if a query needs it, with its own, sometimes narrower, rules.
   table from. Each table may be a different format — a Delta table can
   join an Iceberg table with no format-specific code. Every column
   anywhere in the query must be table-qualified (`a.service`, not
-  `service`) once a `JOIN` is present. `GROUP BY`/aggregates/`ORDER BY`/
+  `service`) once a `JOIN` is present — this includes `ORDER BY` and
+  `GROUP BY`, not just `SELECT`/`WHERE`/`ON`. A joined query's own
+  **result** columns are always alias-qualified too (`a.slug`, not
+  `slug`), unconditionally, even for a column name that only exists on
+  one side of the join and so couldn't actually be ambiguous — unlike
+  engines (e.g. SQLite) that only qualify an output column when two
+  joined tables genuinely share that name. `GROUP BY`/aggregates/`ORDER BY`/
   `LIMIT` all combine with a `JOIN` normally, applied to the joined
   result. A chain of three or more plain `INNER` joins is automatically
   reordered to run the cheapest table first — a query that mixes in any

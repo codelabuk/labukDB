@@ -2,6 +2,7 @@ package com.labuk.labukdb.core.log;
 
 import com.labuk.labukdb.core.decode.ParquetToArrowReader;
 import com.labuk.labukdb.core.log.action.AddFile;
+import com.labuk.labukdb.core.log.action.SingleAction;
 import com.labuk.labukdb.core.storage.MinioConfiguration;
 import com.labuk.labukdb.core.storage.TableLocation;
 import org.apache.arrow.memory.BufferAllocator;
@@ -100,6 +101,16 @@ class RemoteWriteMinioIntegrationTest {
 
             long version = CommitWriter.forLocationSingleWriterOnly(location).appendBatch(batch, Map.of("level", "ERROR"));
             assertEquals(1, version);
+        }
+
+        // Bug table #10: the real commitInfo action round-trips against
+        // real remote storage too, not just local disk.
+        try (java.io.BufferedReader reader = LogStorage.forLocation(location).openReader(CommitFileNames.jsonFileName(1))) {
+            List<SingleAction> actions = new CommitLogReader().readFrom(reader, testRootUri);
+            SingleAction commitInfoAction = actions.stream().filter(a -> a.getCommitInfo() != null).findFirst()
+                    .orElseThrow(() -> new AssertionError("appendBatch's own remote commit must carry a commitInfo action"));
+            assertEquals("WRITE", commitInfoAction.getCommitInfo().getOperation());
+            assertNotNull(commitInfoAction.getCommitInfo().getTimestamp());
         }
 
         // Read back via the already-verified remote read path.
