@@ -571,6 +571,31 @@ mvn clean install -DskipTests
 </dependency>
 ```
 
+### Optional dependencies (add these yourself if you need them)
+
+`labukdb-core`'s own `pom.xml` marks three dependencies
+`<optional>true</optional>`, specifically so a consumer that doesn't need
+them isn't forced to pull them in transitively. Maven does **not** add
+an optional dependency's own transitive jars to *your* project
+automatically — if your code exercises the feature that needs one, add
+it explicitly, at the same version `labukdb-core` itself builds against
+(check `labukdb-core/pom.xml`'s parent `pom.xml` for the current pinned
+version if these drift out of date):
+
+| If you call... | Add this dependency |
+|---|---|
+| `SqlQueryTranslator`/`SqlStatement` (any `--sql`-style real SQL text, not hand-built `Predicate`/`AggregateSpec`) | `com.github.jsqlparser:jsqlparser:5.3` |
+| `TableLocation.forRemote("s3a://...", ...)` / `MinioConfiguration` (S3-compatible storage, including MinIO) | `org.apache.hadoop:hadoop-aws:3.4.3` |
+| `TableLocation.forRemote("abfss://...", ...)` / `AdlsConfiguration` (Azure Data Lake Storage) | `org.apache.hadoop:hadoop-azure:3.4.3` |
+
+Skip whichever rows you don't need — a pure local-disk, no-SQL embedder
+(calling `log`/`planner`/`decode`/`execution` directly, as in the
+"Reading" example just above) needs none of them. Forgetting one you
+*do* need surfaces as a plain `ClassNotFoundException`/`NoClassDefFoundError`
+at the first call into that feature, not a build-time error — `labukdb-core`
+itself compiles and packages fine either way, since these are genuinely
+optional compile-time dependencies to `labukdb-core`, not required ones.
+
 ### Reading
 
 The four layers map onto four calls — resolve a snapshot, plan which
