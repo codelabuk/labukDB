@@ -398,8 +398,17 @@ public final class HashJoinOperator {
         }
     }
 
-    /** One probe chunk's own output root plus (FULL only) its own view of which build rows it matched -- both merged into the caller's shared state only after every chunk has finished, never concurrently. */
-    private record ChunkResult(VectorSchemaRoot localResult, BitSet matchedBuildRows) {
+    /**
+     * One probe chunk's own output root plus (FULL only) its own view of
+     * which build rows it matched -- both merged into the caller's shared
+     * state only after every chunk has finished, never concurrently.
+     * Package-private, not {@code private}, specifically so a test can
+     * build one directly against a real allocator to prove {@link
+     * #runOnDecodeThreadPool} never leaks a chunk's {@code localResult}
+     * (bug table #12) -- same package-private-for-testing convention
+     * {@code QueryCommand.scanAndPrintUpToLimit} already uses.
+     */
+    record ChunkResult(VectorSchemaRoot localResult, BitSet matchedBuildRows) {
     }
 
     /**
@@ -421,28 +430,57 @@ public final class HashJoinOperator {
         return results;
     }
 
-    /** Submits every chunk to {@link DecodeThreadPool} and blocks on each in chunk order -- correctness (ordering, matched-row union) never depends on completion order, only this collection order does. */
-    private static List<ChunkResult> runOnDecodeThreadPool(List<Callable<ChunkResult>> tasks) {
+    /**
+     * Submits every chunk to {@link DecodeThreadPool} and blocks on each in
+     * chunk order -- correctness (ordering, matched-row union) never
+     * depends on completion order, only this collection order does.
+     * Package-private, not {@code private} (see {@link ChunkResult}'s own
+     * javadoc for why).
+     *
+     * <p><b>Bug table #12 fix:</b> every future is always waited on, even
+     * after an earlier one has already failed -- the old code's loop broke
+     * out of {@code future.get()} on the first failure and only closed the
+     * successes already collected up to that point, leaking the {@code
+     * VectorSchemaRoot} (off-heap Arrow buffers) of any later chunk that
+     * went on to finish successfully on its own pool thread, since nothing
+     * ever retrieved or closed it. This drains every future regardless of
+     * outcome, remembers only the first failure, closes every success once
+     * all are in hand if any failure occurred, and re-raises that first
+     * failure -- same observable success/failure behavior as before, just
+     * without ever leaving a completed chunk's result unretrieved.
+     */
+    static List<ChunkResult> runOnDecodeThreadPool(List<Callable<ChunkResult>> tasks) {
         List<Future<ChunkResult>> futures = new ArrayList<>(tasks.size());
         for (Callable<ChunkResult> task : tasks) {
             futures.add(DecodeThreadPool.get().submit(task));
         }
         List<ChunkResult> results = new ArrayList<>(tasks.size());
-        try {
-            for (Future<ChunkResult> future : futures) {
+        Throwable firstFailure = null;
+        boolean interrupted = false;
+        for (Future<ChunkResult> future : futures) {
+            try {
                 results.add(future.get());
+            } catch (ExecutionException e) {
+                if (firstFailure == null) {
+                    firstFailure = e.getCause();
+                }
+            } catch (InterruptedException e) {
+                interrupted = true;
+                if (firstFailure == null) {
+                    firstFailure = e;
+                }
             }
-            return results;
-        } catch (ExecutionException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            for (ChunkResult result : results) {
-                result.localResult().close();
-            }
-            Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
-            throw cause instanceof RuntimeException re ? re : new RuntimeException("A parallel probe chunk failed", cause);
         }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        if (firstFailure == null) {
+            return results;
+        }
+        for (ChunkResult result : results) {
+            result.localResult().close();
+        }
+        throw firstFailure instanceof RuntimeException re ? re : new RuntimeException("A parallel probe chunk failed", firstFailure);
     }
 
     /**
