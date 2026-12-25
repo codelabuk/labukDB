@@ -190,6 +190,25 @@ import java.util.List;
  *              immediately after {@code GROUP BY}/aggregate computation
  *              and before {@code distinct}/{@code ORDER BY}/{@code
  *              LIMIT} (standard SQL order).
+ * @param columnAliases bug table #16; parallel to {@code columns}, same
+ *              size, same order — entry {@code i} is the {@code AS}
+ *              alias written for a plain {@code Column} SELECT item at
+ *              that position, or {@code null} when none was written
+ *              (the common case). Aggregates/computed columns/window
+ *              functions already carry their own alias on their own
+ *              spec's {@code outputName()} (required for an aggregate,
+ *              optional defaulting to {@code null} for the others) — this
+ *              field exists only because a bare {@code Column} SELECT
+ *              item had nowhere to put one: {@code columns} itself holds
+ *              the *source* name, needed verbatim for decode-time
+ *              projection pushdown and for every later clause's own
+ *              column lookups, so the alias can't simply replace it
+ *              there. Applied as the very last step before a result is
+ *              printed or handed to a caller — see {@code
+ *              QueryCommand#applyColumnAliases}'s own javadoc — never
+ *              earlier, since {@code HAVING}/window functions/{@code
+ *              DISTINCT}/{@code ORDER BY} all still look {@code columns}
+ *              up by its source name.
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
@@ -197,7 +216,8 @@ public record SqlQuery(String table, String baseAlias, List<String> columns, Pre
                         List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom,
                         List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
                         List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,
-                        LateralJoin lateralJoin, RecursiveCte recursiveCte, boolean distinct, Predicate having) {
+                        LateralJoin lateralJoin, RecursiveCte recursiveCte, boolean distinct, Predicate having,
+                        List<String> columnAliases) {
 
     /**
      * One step of a left-deep join chain: joins the table/alias

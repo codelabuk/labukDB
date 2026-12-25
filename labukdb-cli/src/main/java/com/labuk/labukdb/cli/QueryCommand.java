@@ -302,6 +302,13 @@ final class QueryCommand {
                                 result = sorted;
                             }
                         }
+                        VectorSchemaRoot aliased = applyColumnAliases(result, query.columns(), query.columnAliases(), allocator);
+                        if (aliased != result) {
+                            if (result != combined) {
+                                result.close();
+                            }
+                            result = aliased;
+                        }
                         printHeader(result);
                         printRows(result, result.getRowCount());
                         System.out.println();
@@ -316,9 +323,10 @@ final class QueryCommand {
                 // SQL engine Phase 2: no ORDER BY/GROUP BY, so "any N matching
                 // rows" can stop as soon as N are found -- never opens a later
                 // file once satisfied, unlike CombinedQueryExecutor.
-                scanAndPrintUpToLimit(resolved.files(), resolved.columns(), resolved.limit().limit(), allocator);
+                scanAndPrintUpToLimit(resolved.files(), resolved.columns(), query.columnAliases(),
+                        resolved.limit().limit(), allocator);
             } else {
-                scanAndPrintAllFiles(resolved.files(), resolved.columns(), allocator);
+                scanAndPrintAllFiles(resolved.files(), resolved.columns(), query.columnAliases(), allocator);
             }
         }
     }
@@ -396,7 +404,7 @@ final class QueryCommand {
                 query.groupByColumns(), query.aggregates(), query.orderBy(), query.limit(), newJoins,
                 query.scalarSubqueries(), query.derivedFrom(), query.computedColumns(), query.windowFunctions(),
                 query.groupingSets(), query.groupingFunctions(), query.lateralJoin(), query.recursiveCte(),
-                query.distinct(), query.having());
+                query.distinct(), query.having(), query.columnAliases());
     }
 
     /**
@@ -512,7 +520,7 @@ final class QueryCommand {
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
                 finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom(),
                 finalComputedColumns, query.windowFunctions(), finalGroupingSets, finalGroupingFunctions,
-                query.lateralJoin(), query.recursiveCte(), query.distinct(), finalHaving));
+                query.lateralJoin(), query.recursiveCte(), query.distinct(), finalHaving, query.columnAliases()));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
@@ -1043,13 +1051,22 @@ final class QueryCommand {
                     : hasComputedColumns
                         ? new ComputedColumnOperator().project(current, query.columns(), query.computedColumns(), allocator)
                         : new VectorSchemaRoot(query.columns().stream().map(current::getVector).toList());
+            boolean toPrintIsIndependentCopy = hasComputedColumns && !alreadyFinalShape;
+            VectorSchemaRoot aliased = applyColumnAliases(toPrint, query.columns(), query.columnAliases(), allocator);
+            if (aliased != toPrint) {
+                if (toPrintIsIndependentCopy) {
+                    toPrint.close();
+                }
+                toPrint = aliased;
+                toPrintIsIndependentCopy = true;
+            }
             try {
                 printHeader(toPrint);
                 printRows(toPrint, toPrint.getRowCount());
                 System.out.println();
                 System.out.println(toPrint.getRowCount() + " row(s)");
             } finally {
-                if (hasComputedColumns && !alreadyFinalShape) {
+                if (toPrintIsIndependentCopy) {
                     toPrint.close();
                 }
             }
@@ -1204,7 +1221,14 @@ final class QueryCommand {
 
         VectorSchemaRoot result = new CombinedQueryExecutor().execute(resolved.files(), resolved.columns(),
                 groupByColumns, groupingSets, aggregates, groupingFunctions, sortKeys, limitValue, allocator);
-        return result == null ? Optional.empty() : Optional.of(result);
+        if (result == null) {
+            return Optional.empty();
+        }
+        VectorSchemaRoot aliased = applyColumnAliases(result, query.columns(), query.columnAliases(), allocator);
+        if (aliased != result) {
+            result.close();
+        }
+        return Optional.of(aliased);
     }
 
     /** {@link #materializeForUnion}'s join-chain counterpart -- same resolution {@link #runSqlJoin} uses, minus printing; see that method's own javadoc for the join-folding shape. */
@@ -1313,7 +1337,7 @@ final class QueryCommand {
                 // (e.g. join keys not in the SELECT list) with no owner left
                 // to close them. A genuine copy keeps the two lifetimes
                 // fully separate instead.
-                return Optional.of(projectColumns(current, query.columns(), allocator));
+                return Optional.of(projectColumns(current, query.columns(), query.columnAliases(), allocator));
             }
             VectorSchemaRoot result = current;
             current = null; // ownership transferred to the caller -- finally below must not close it
@@ -1366,9 +1390,24 @@ final class QueryCommand {
         return ParallelFutures.submitAllAndCollect(DecodeThreadPool.get(), tasks, VectorSchemaRoot::close);
     }
 
-    /** An independent copy of {@code columnNames} from {@code source} -- see {@link #materializeJoinForUnion}'s own javadoc for why this can't be a zero-copy view there. */
-    private static VectorSchemaRoot projectColumns(VectorSchemaRoot source, List<String> columnNames, BufferAllocator allocator) {
-        List<Field> fields = columnNames.stream().map(name -> source.getVector(name).getField()).toList();
+    /**
+     * An independent copy of {@code columnNames} from {@code source} --
+     * see {@link #materializeJoinForUnion}'s own javadoc for why this
+     * can't be a zero-copy view there. {@code aliases} is {@code null} or
+     * parallel to {@code columnNames} (bug table #16): entry {@code i},
+     * when non-null, names the output field {@code columnNames.get(i)}
+     * is given instead of its own source name -- e.g. a derived table's
+     * own {@code SELECT a AS x FROM t} makes {@code "x"} the name the
+     * outer query must be able to reference, not {@code "a"}.
+     */
+    private static VectorSchemaRoot projectColumns(VectorSchemaRoot source, List<String> columnNames,
+                                                      List<String> aliases, BufferAllocator allocator) {
+        List<Field> fields = new ArrayList<>(columnNames.size());
+        for (int i = 0; i < columnNames.size(); i++) {
+            Field sourceField = source.getVector(columnNames.get(i)).getField();
+            String alias = aliases == null ? null : aliases.get(i);
+            fields.add(alias == null ? sourceField : new Field(alias, sourceField.getFieldType(), sourceField.getChildren()));
+        }
         VectorSchemaRoot result = VectorSchemaRoot.create(new Schema(fields), allocator);
         result.allocateNew();
         int rowCount = source.getRowCount();
@@ -1378,6 +1417,54 @@ final class QueryCommand {
             FieldVector resultVector = resultVectors.get(c);
             for (int r = 0; r < rowCount; r++) {
                 resultVector.copyFromSafe(r, r, sourceVector);
+            }
+        }
+        result.setRowCount(rowCount);
+        return result;
+    }
+
+    /**
+     * Bug table #16: renames whichever of {@code root}'s own fields
+     * correspond to a plain {@code Column} SELECT item that had an
+     * {@code AS} alias -- applied as the very last step before a result
+     * is printed or handed to a caller, never earlier, since {@code
+     * HAVING}/window functions/{@code DISTINCT}/{@code ORDER BY} all
+     * still look {@code columns} up by its source name (see {@code
+     * SqlQuery.columnAliases}'s own javadoc). A no-op, returning {@code
+     * root} unchanged, when {@code aliases} is {@code null} or carries no
+     * alias at all -- the common case, so there's nothing to rename and
+     * no reason to pay for a copy. Unlike {@link #projectColumns}, this
+     * keeps every one of {@code root}'s own existing columns, in their
+     * existing order, renaming only the ones a {@code columns} entry
+     * matches by name -- correct regardless of whether {@code root} also
+     * carries columns {@code columns} doesn't mention (e.g. an
+     * aggregate's own group-by/output columns, never aliased by this
+     * path at all).
+     */
+    private static VectorSchemaRoot applyColumnAliases(VectorSchemaRoot root, List<String> columns,
+                                                          List<String> aliases, BufferAllocator allocator) {
+        if (aliases == null || aliases.stream().allMatch(a -> a == null)) {
+            return root;
+        }
+        Map<String, String> renames = new LinkedHashMap<>();
+        for (int i = 0; i < columns.size(); i++) {
+            if (aliases.get(i) != null) {
+                renames.put(columns.get(i), aliases.get(i));
+            }
+        }
+        List<Field> renamedFields = new ArrayList<>();
+        for (Field field : root.getSchema().getFields()) {
+            String alias = renames.get(field.getName());
+            renamedFields.add(alias == null ? field : new Field(alias, field.getFieldType(), field.getChildren()));
+        }
+        VectorSchemaRoot result = VectorSchemaRoot.create(new Schema(renamedFields), allocator);
+        result.allocateNew();
+        List<FieldVector> sourceVectors = root.getFieldVectors();
+        List<FieldVector> resultVectors = result.getFieldVectors();
+        int rowCount = root.getRowCount();
+        for (int c = 0; c < sourceVectors.size(); c++) {
+            for (int r = 0; r < rowCount; r++) {
+                resultVectors.get(c).copyFromSafe(r, r, sourceVectors.get(c));
             }
         }
         result.setRowCount(rowCount);
@@ -1459,7 +1546,7 @@ final class QueryCommand {
             // explicit SELECT list when nothing aggregated (an aggregate's
             // groupBy++outputs IS that final shape already).
             if (!aggregating && !query.columns().isEmpty()) {
-                VectorSchemaRoot projected = projectColumns(current, query.columns(), allocator);
+                VectorSchemaRoot projected = projectColumns(current, query.columns(), query.columnAliases(), allocator);
                 current.close();
                 current = projected;
             }
@@ -1516,7 +1603,7 @@ final class QueryCommand {
 
         SqlQuery outerMaterializationQuery = new SqlQuery(query.table(), null, List.copyOf(outerColumnsNeeded),
                 query.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                List.of(), List.of(), List.of(), List.of(), null, null, false, null);
+                List.of(), List.of(), List.of(), List.of(), null, null, false, null, null);
         Optional<VectorSchemaRoot> outerResult = materializeForUnion(outerMaterializationQuery, catalog, parsed, allocator);
         if (outerResult.isEmpty()) {
             System.out.println("0 row(s)");
@@ -1544,7 +1631,7 @@ final class QueryCommand {
             }
             SqlQuery innerMaterializationQuery = new SqlQuery(innerQuery.table(), null, List.copyOf(innerColumnsNeeded),
                     innerQuery.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                    List.of(), List.of(), List.of(), List.of(), null, null, false, null);
+                    List.of(), List.of(), List.of(), List.of(), null, null, false, null, null);
             Optional<VectorSchemaRoot> innerResult = materializeForUnion(innerMaterializationQuery, catalog, parsed, allocator);
             if (innerResult.isEmpty()) {
                 if (!lateral.preserveOuterRows()) {
@@ -1566,7 +1653,7 @@ final class QueryCommand {
                     }
                     try {
                         VectorSchemaRoot toPrint = query.columns().isEmpty() ? result
-                                : projectColumns(result, query.columns(), allocator);
+                                : projectColumns(result, query.columns(), query.columnAliases(), allocator);
                         try {
                             printHeader(toPrint);
                             printRows(toPrint, toPrint.getRowCount());
@@ -1795,7 +1882,7 @@ final class QueryCommand {
         SqlQuery realSideQuery = new SqlQuery(realTableName, null, List.copyOf(realColumnsNeeded),
                 baseIsCte ? step.rightPredicate() : recursiveQuery.predicate(),
                 List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
-                List.of(), List.of(), List.of(), List.of(), null, null, false, null);
+                List.of(), List.of(), List.of(), List.of(), null, null, false, null, null);
         Optional<VectorSchemaRoot> realSideResult = materializeForUnion(realSideQuery, catalog, parsed, allocator);
         if (realSideResult.isEmpty()) {
             throw new IllegalArgumentException("WITH RECURSIVE's recursive branch where its real table '"
@@ -1859,7 +1946,7 @@ final class QueryCommand {
      * has no row cap at all.
      */
     private static void scanAndPrintAllFiles(List<FileScan> files, List<String> columns,
-                                               BufferAllocator allocator) throws Exception {
+                                               List<String> columnAliases, BufferAllocator allocator) throws Exception {
         ParquetToArrowReader reader = new ParquetToArrowReader();
         int totalRows = 0;
         boolean headerPrinted = false;
@@ -1867,12 +1954,19 @@ final class QueryCommand {
         for (FileScan file : files) {
             try (VectorSchemaRoot root = reader.read(file.dataFile(), allocator, columns,
                     file.residualPredicate(), file.partitionValues())) {
-                if (!headerPrinted) {
-                    printHeader(root);
-                    headerPrinted = true;
+                VectorSchemaRoot toPrint = applyColumnAliases(root, columns, columnAliases, allocator);
+                try {
+                    if (!headerPrinted) {
+                        printHeader(toPrint);
+                        headerPrinted = true;
+                    }
+                    printRows(toPrint, toPrint.getRowCount());
+                    totalRows += toPrint.getRowCount();
+                } finally {
+                    if (toPrint != root) {
+                        toPrint.close();
+                    }
                 }
-                printRows(root, root.getRowCount());
-                totalRows += root.getRowCount();
             }
         }
 
@@ -1894,6 +1988,11 @@ final class QueryCommand {
      */
     static void scanAndPrintUpToLimit(List<FileScan> files, List<String> columns, long limit,
                                        BufferAllocator allocator) throws Exception {
+        scanAndPrintUpToLimit(files, columns, null, limit, allocator);
+    }
+
+    private static void scanAndPrintUpToLimit(List<FileScan> files, List<String> columns, List<String> columnAliases,
+                                                 long limit, BufferAllocator allocator) throws Exception {
         ParquetToArrowReader reader = new ParquetToArrowReader();
         long remaining = limit;
         long totalRows = 0;
@@ -1905,14 +2004,21 @@ final class QueryCommand {
             }
             try (VectorSchemaRoot root = reader.read(file.dataFile(), allocator, columns,
                     file.residualPredicate(), file.partitionValues())) {
-                if (!headerPrinted) {
-                    printHeader(root);
-                    headerPrinted = true;
+                VectorSchemaRoot toPrint = applyColumnAliases(root, columns, columnAliases, allocator);
+                try {
+                    if (!headerPrinted) {
+                        printHeader(toPrint);
+                        headerPrinted = true;
+                    }
+                    int toPrintCount = (int) Math.min(toPrint.getRowCount(), remaining);
+                    printRows(toPrint, toPrintCount);
+                    totalRows += toPrintCount;
+                    remaining -= toPrintCount;
+                } finally {
+                    if (toPrint != root) {
+                        toPrint.close();
+                    }
                 }
-                int toPrint = (int) Math.min(root.getRowCount(), remaining);
-                printRows(root, toPrint);
-                totalRows += toPrint;
-                remaining -= toPrint;
             }
         }
 

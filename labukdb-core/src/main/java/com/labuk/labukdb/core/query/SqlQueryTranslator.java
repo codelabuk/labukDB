@@ -434,13 +434,14 @@ public final class SqlQueryTranslator {
         // When aggregating, "columns" isn't a separate projection concept --
         // the output is groupByColumns ++ aggregate outputs (AggregateOperator's
         // own shape); plain SELECT items collected above are not otherwise used.
-        List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
-                ? shape.columns() : List.of();
+        boolean isAggregating = !(shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty());
+        List<String> effectiveColumns = isAggregating ? List.of() : shape.columns();
+        List<String> effectiveColumnAliases = isAggregating ? List.of() : shape.columnAliases();
 
         return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
                 shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
                 shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(),
-                null, null, shape.distinct(), shape.having());
+                null, null, shape.distinct(), shape.having(), effectiveColumnAliases);
     }
 
     /**
@@ -503,12 +504,14 @@ public final class SqlQueryTranslator {
         if (shape.having() != null) {
             throw new IllegalArgumentException("HAVING on a derived table's outer query is not supported yet: " + outer);
         }
-        List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
-                ? shape.columns() : List.of();
+        boolean isAggregating = !(shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty());
+        List<String> effectiveColumns = isAggregating ? List.of() : shape.columns();
+        List<String> effectiveColumnAliases = isAggregating ? List.of() : shape.columnAliases();
 
         return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
                 shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(),
-                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null, null, false, null);
+                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null, null, false,
+                null, effectiveColumnAliases);
     }
 
     /**
@@ -593,6 +596,10 @@ public final class SqlQueryTranslator {
             if (!(item.getExpression() instanceof Column column)) {
                 throw new IllegalArgumentException("A LATERAL subquery's SELECT only supports plain columns: " + item);
             }
+            if (item.getAlias() != null) {
+                throw new IllegalArgumentException("An AS alias on a LATERAL subquery's own SELECT column is not "
+                        + "supported yet (bug table #16's named gap, not a silent drop): " + item);
+            }
             innerColumns.add(column.getColumnName());
         }
 
@@ -627,13 +634,17 @@ public final class SqlQueryTranslator {
 
         SqlQuery innerQuery = new SqlQuery(innerTable.getName(), innerAlias, innerColumns,
                 buildConjunctionPredicate(ownFilterConjuncts), List.of(), List.of(), innerOrderBy, innerLimit,
-                List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null, null, false, null);
+                List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null, null, false, null, null);
 
         Set<String> allAliases = Set.of(outerAlias, innerAlias);
         List<String> outerColumns = new ArrayList<>();
         for (SelectItem<?> item : outer.getSelectItems()) {
             if (!(item.getExpression() instanceof Column column)) {
                 throw new IllegalArgumentException("A LATERAL join's SELECT only supports plain columns: " + item);
+            }
+            if (item.getAlias() != null) {
+                throw new IllegalArgumentException("An AS alias on a LATERAL join's own SELECT column is not "
+                        + "supported yet (bug table #16's named gap, not a silent drop): " + item);
             }
             String qualified = requireQualifiedColumnName(column, allAliases);
             if (qualified.startsWith(innerAlias + ".") && !innerColumns.contains(column.getColumnName())) {
@@ -691,7 +702,7 @@ public final class SqlQueryTranslator {
         SqlQuery.LateralJoin lateralJoinSpec = new SqlQuery.LateralJoin(outerAlias, innerQuery, correlationKeys, preserveOuterRows);
         return new SqlQuery(baseTable.getName(), outerAlias, outerColumns, outerPredicate, List.of(), List.of(),
                 outerOrderBy, outerLimit, List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(),
-                lateralJoinSpec, null, false, null);
+                lateralJoinSpec, null, false, null, null);
     }
 
     /** AND-flattens {@code expr} into {@code out}, same top-level-AND-only scope every other WHERE-splitting helper in this class shares. */
@@ -711,11 +722,12 @@ public final class SqlQueryTranslator {
                                    List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit,
                                    List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
                                    List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,
-                                   boolean distinct, Predicate having) {
+                                   boolean distinct, Predicate having, List<String> columnAliases) {
     }
 
     private static FlatQueryShape buildFlatShape(PlainSelect plainSelect) {
         List<String> columns = new ArrayList<>();
+        List<String> columnAliases = new ArrayList<>();
         List<AggregateSpec> aggregates = new ArrayList<>();
         List<ComputedColumnSpec> computedColumns = new ArrayList<>();
         List<WindowFunctionSpec> windowFunctions = new ArrayList<>();
@@ -724,6 +736,7 @@ public final class SqlQueryTranslator {
             Expression expr = item.getExpression();
             if (expr instanceof Column column) {
                 columns.add(column.getColumnName());
+                columnAliases.add(item.getUnquotedAliasName());
             } else if (expr instanceof AnalyticExpression analytic) {
                 windowFunctions.add(toWindowFunctionSpec(analytic, item));
             } else if (expr instanceof Function function) {
@@ -810,7 +823,8 @@ public final class SqlQueryTranslator {
         }
 
         return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, computedColumns,
-                windowFunctions, groupingSets, groupingFunctions, plainSelect.getDistinct() != null, having);
+                windowFunctions, groupingSets, groupingFunctions, plainSelect.getDistinct() != null, having,
+                columnAliases);
     }
 
     /** SQL engine, computed SELECT expressions increment 1: {@code +}/{@code -}/{@code *}/{@code /} only -- no scalar functions, no {@code CASE}, no string concatenation. */
@@ -998,13 +1012,14 @@ public final class SqlQueryTranslator {
         if (shape.having() != null) {
             throw new IllegalArgumentException("HAVING on WITH RECURSIVE's outer query is not supported yet: " + outer);
         }
-        List<String> effectiveColumns = (shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty())
-                ? shape.columns() : List.of();
+        boolean isAggregating = !(shape.groupByColumns().isEmpty() && shape.aggregates().isEmpty());
+        List<String> effectiveColumns = isAggregating ? List.of() : shape.columns();
+        List<String> effectiveColumnAliases = isAggregating ? List.of() : shape.columnAliases();
 
         return new SqlQuery(null, cteAlias, effectiveColumns, shape.predicate(), shape.groupByColumns(),
                 shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
                 shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(),
-                null, recursiveCte, false, null);
+                null, recursiveCte, false, null, effectiveColumnAliases);
     }
 
     /** {@code true} iff {@code plainSelect}'s own FROM or any JOIN's right side names {@code tableName}. */
@@ -1132,6 +1147,7 @@ public final class SqlQueryTranslator {
         Set<String> unsafeForPredicatePushdown = classifyPredicateSafety(baseAlias, types, rightAliases);
 
         List<String> joinColumns = new ArrayList<>();
+        List<String> joinColumnAliases = new ArrayList<>();
         List<AggregateSpec> aggregates = new ArrayList<>();
         List<ComputedColumnSpec> computedColumns = new ArrayList<>();
         List<GroupingSpec> groupingFunctions = new ArrayList<>();
@@ -1139,6 +1155,7 @@ public final class SqlQueryTranslator {
             Expression expr = item.getExpression();
             if (expr instanceof Column column) {
                 joinColumns.add(requireQualifiedColumnName(column, allAliases));
+                joinColumnAliases.add(item.getUnquotedAliasName());
             } else if (expr instanceof AnalyticExpression) {
                 // Window functions increment 1: single-table only -- a JOIN
                 // (explicit, or a WHERE-clause IN/EXISTS/scalar subquery that
@@ -1223,7 +1240,9 @@ public final class SqlQueryTranslator {
         // once GROUP BY/aggregates are present, AggregateOperator's own output
         // shape (groupByColumns ++ aggregate outputs) is the real final shape,
         // so the plain SELECT columns collected above are irrelevant.
-        List<String> effectiveColumns = (groupByColumns.isEmpty() && aggregates.isEmpty()) ? joinColumns : List.of();
+        boolean isAggregating = !(groupByColumns.isEmpty() && aggregates.isEmpty());
+        List<String> effectiveColumns = isAggregating ? List.of() : joinColumns;
+        List<String> effectiveColumnAliases = isAggregating ? List.of() : joinColumnAliases;
 
         // SQL engine Phase 4: peel off any IN/EXISTS/NOT IN/NOT EXISTS
         // subquery conditions BEFORE the normal per-table WHERE split below
@@ -1276,7 +1295,8 @@ public final class SqlQueryTranslator {
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
                 groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns, List.of(),
-                groupingSets, groupingFunctions, null, null, plainSelect.getDistinct() != null, having);
+                groupingSets, groupingFunctions, null, null, plainSelect.getDistinct() != null, having,
+                effectiveColumnAliases);
     }
 
     private static JoinType joinType(Join join) {
