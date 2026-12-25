@@ -11,13 +11,31 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Entry point. {@code java -cp ... LabukDbServerApp [port]}, default
- * port 9443.
+ * Entry point. {@code java -cp ... LabukDbServerApp [port] [host]},
+ * default port 9443, default host {@code 127.0.0.1} (see bug table #11
+ * below).
  *
  * A client's {@code GetFlightInfo} command should point at a specific
  * table root (see {@code FlightQueryRequest}) — this server itself is
  * table-agnostic; it resolves whatever {@code tableRoot} each request asks
  * for, rather than being started against one fixed table.
+ *
+ * <b>Bug table #11: binds loopback-only by default, not every interface.</b>
+ * Previously hardcoded {@code Location.forGrpcInsecure("0.0.0.0", port)}
+ * with no way to override — meaning every real deployment of this class,
+ * including through a thin embedding wrapper that never touches this
+ * file, was reachable from every network interface on the host by
+ * default, compounded by status table #46 (no built-in authentication).
+ * Confirmed independently: {@code labuk-library}'s own embedding bridge
+ * (a separate project's {@code LocalServer.java}) couldn't use this class
+ * at all for exactly this reason and had to hand-roll its own {@code
+ * FlightServer.builder(...)} call just to bind {@code 127.0.0.1}. Now
+ * configurable via an optional second positional argument, defaulting to
+ * the safe, loopback-only {@code 127.0.0.1} rather than the previous
+ * always-public default — a caller that genuinely wants this server
+ * reachable from other hosts opts in explicitly (e.g. {@code 0.0.0.0} or
+ * a specific interface address) rather than it being the unannounced
+ * default.
  *
  * <b>Graceful shutdown, closing a real gap</b> (status table #29): {@code
  * FlightServer.close()} shuts down its own gRPC executor but never awaits
@@ -41,20 +59,20 @@ public final class LabukDbServerApp {
 
     static final long EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 10;
 
+    /** Loopback-only, not every interface -- see this class's own javadoc for why #11 made this the default instead of {@code 0.0.0.0}. */
+    static final String DEFAULT_HOST = "127.0.0.1";
+
     public static void main(String[] args) throws Exception {
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 9443;
+        String host = args.length > 1 ? args[1] : DEFAULT_HOST;
         Thread mainThread = Thread.currentThread();
 
         try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
             LabukDbFlightProducer producer = new LabukDbFlightProducer(allocator);
-            Location location = Location.forGrpcInsecure("0.0.0.0", port);
             ExecutorService grpcExecutor = Executors.newCachedThreadPool();
 
-            try (FlightServer server = FlightServer.builder(allocator, location, producer)
-                    .executor(grpcExecutor)
-                    .build()) {
-                server.start();
-                System.out.println("labukdb listening on " + location.getUri());
+            try (FlightServer server = startServer(allocator, host, port, grpcExecutor, producer)) {
+                System.out.println("labukdb listening on " + server.getLocation().getUri());
 
                 // Only triggers the close and then waits for this same main
                 // thread to actually finish its own full cleanup (the
@@ -81,6 +99,24 @@ public final class LabukDbServerApp {
                 awaitExecutorTermination(grpcExecutor);
             }
         }
+    }
+
+    /**
+     * Builds, starts, and returns the real {@link FlightServer} bound to
+     * {@code host}:{@code port} -- extracted out of {@link #main} so a
+     * test can start one directly (at a specific {@code host}) and
+     * assert against it, without going through {@code main}'s own
+     * infinite {@link FlightServer#awaitTermination()} call or its
+     * JVM-shutdown-only hook.
+     */
+    static FlightServer startServer(BufferAllocator allocator, String host, int port,
+                                      ExecutorService grpcExecutor, LabukDbFlightProducer producer) throws Exception {
+        Location location = Location.forGrpcInsecure(host, port);
+        FlightServer server = FlightServer.builder(allocator, location, producer)
+                .executor(grpcExecutor)
+                .build();
+        server.start();
+        return server;
     }
 
     /**
