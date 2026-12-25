@@ -1270,7 +1270,34 @@ public final class SqlQueryTranslator {
             Set<String> priorAliases = new LinkedHashSet<>(aliasesInOrder.subList(0, i + 1));
             List<SqlQuery.JoinKeyPair> keys = new ArrayList<>();
             List<SqlQuery.JoinResidualCondition> residuals = new ArrayList<>();
-            splitOnClause(joins.get(i).getOnExpression(), priorAliases, rightAlias, keys, residuals);
+            List<Column> usingColumns = joins.get(i).getUsingColumns();
+            if (usingColumns != null && !usingColumns.isEmpty()) {
+                // jsqlparser stores a USING join's columns separately from
+                // onExpressions and leaves the latter empty -- calling
+                // getOnExpression() unconditionally (the old code) does an
+                // unguarded LinkedList.get(0) on that empty list and throws
+                // a raw IndexOutOfBoundsException instead of a clean
+                // rejection (bug table #17). A USING column carries no
+                // table qualifier at all, so resolving which already-joined
+                // table it belongs to needs this step to have exactly one
+                // (this query's first JOIN); a later step's priorAliases
+                // can have more than one candidate, which this engine can't
+                // disambiguate without reading each table's own schema.
+                if (priorAliases.size() != 1) {
+                    throw new IllegalArgumentException("JOIN ... USING is not supported yet past a query's "
+                            + "first JOIN -- it can't tell which of " + priorAliases + " a USING column belongs "
+                            + "to without reading the table's own schema: " + joins.get(i));
+                }
+                String priorAlias = priorAliases.iterator().next();
+                for (Column usingColumn : usingColumns) {
+                    keys.add(new SqlQuery.JoinKeyPair(priorAlias, usingColumn.getColumnName(), usingColumn.getColumnName()));
+                }
+            } else if (joins.get(i).getOnExpressions().isEmpty()) {
+                throw new IllegalArgumentException("JOIN with neither an ON condition nor a USING clause is not "
+                        + "supported yet (no CROSS JOIN without a condition): " + joins.get(i));
+            } else {
+                splitOnClause(joins.get(i).getOnExpression(), priorAliases, rightAlias, keys, residuals);
+            }
             if (keys.isEmpty()) {
                 throw new IllegalArgumentException("JOIN ON needs at least one column-to-column equality "
                         + "(non-equi conditions like '>' may only be AND-combined alongside one, not alone): "
