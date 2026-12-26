@@ -439,7 +439,7 @@ public final class SqlQueryTranslator {
         List<String> effectiveColumnAliases = isAggregating ? List.of() : shape.columnAliases();
 
         return new SqlQuery(table.getName(), null, effectiveColumns, shape.predicate(), shape.groupByColumns(),
-                shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
+                shape.aggregates(), shape.orderBy(), shape.limit(), shape.offset(), List.of(), List.of(), null,
                 shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(),
                 null, null, shape.distinct(), shape.having(), effectiveColumnAliases);
     }
@@ -509,9 +509,9 @@ public final class SqlQueryTranslator {
         List<String> effectiveColumnAliases = isAggregating ? List.of() : shape.columnAliases();
 
         return new SqlQuery(null, derivedTable.getAlias().getName(), effectiveColumns, shape.predicate(),
-                shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(),
-                innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null, null, false,
-                null, effectiveColumnAliases);
+                shape.groupByColumns(), shape.aggregates(), shape.orderBy(), shape.limit(), shape.offset(), List.of(),
+                List.of(), innerQuery, shape.computedColumns(), shape.windowFunctions(), List.of(), List.of(), null,
+                null, false, null, effectiveColumnAliases);
     }
 
     /**
@@ -631,9 +631,13 @@ public final class SqlQueryTranslator {
         if (inner.getLimit() != null && inner.getLimit().getRowCount() != null) {
             innerLimit = longLiteral(inner.getLimit().getRowCount());
         }
+        if (inner.getOffset() != null) {
+            throw new IllegalArgumentException(
+                    "OFFSET inside a LATERAL subquery's own LIMIT is not supported yet: " + lateralJoinNode);
+        }
 
         SqlQuery innerQuery = new SqlQuery(innerTable.getName(), innerAlias, innerColumns,
-                buildConjunctionPredicate(ownFilterConjuncts), List.of(), List.of(), innerOrderBy, innerLimit,
+                buildConjunctionPredicate(ownFilterConjuncts), List.of(), List.of(), innerOrderBy, innerLimit, 0,
                 List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(), null, null, false, null, null);
 
         Set<String> allAliases = Set.of(outerAlias, innerAlias);
@@ -698,10 +702,13 @@ public final class SqlQueryTranslator {
         if (outer.getLimit() != null && outer.getLimit().getRowCount() != null) {
             outerLimit = longLiteral(outer.getLimit().getRowCount());
         }
+        if (outer.getOffset() != null) {
+            throw new IllegalArgumentException("OFFSET combined with a LATERAL join is not supported yet: " + outer);
+        }
 
         SqlQuery.LateralJoin lateralJoinSpec = new SqlQuery.LateralJoin(outerAlias, innerQuery, correlationKeys, preserveOuterRows);
         return new SqlQuery(baseTable.getName(), outerAlias, outerColumns, outerPredicate, List.of(), List.of(),
-                outerOrderBy, outerLimit, List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(),
+                outerOrderBy, outerLimit, 0, List.of(), List.of(), null, List.of(), List.of(), List.of(), List.of(),
                 lateralJoinSpec, null, false, null, null);
     }
 
@@ -719,7 +726,7 @@ public final class SqlQueryTranslator {
 
     /** The columns/predicate/groupBy/aggregates/orderBy/limit/computedColumns/windowFunctions/groupingSets/groupingFunctions shape shared by the plain non-join path and a derived table's outer query -- see {@link #translateDerivedTable}'s own javadoc for why these can't be qualified/joined. */
     private record FlatQueryShape(List<String> columns, Predicate predicate, List<String> groupByColumns,
-                                   List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit,
+                                   List<AggregateSpec> aggregates, List<SortKey> orderBy, long limit, long offset,
                                    List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
                                    List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,
                                    boolean distinct, Predicate having, List<String> columnAliases) {
@@ -821,10 +828,48 @@ public final class SqlQueryTranslator {
         if (plainSelect.getLimit() != null && plainSelect.getLimit().getRowCount() != null) {
             limit = longLiteral(plainSelect.getLimit().getRowCount());
         }
+        long offset = parseOffset(plainSelect, limit, orderBy);
 
-        return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, computedColumns,
-                windowFunctions, groupingSets, groupingFunctions, plainSelect.getDistinct() != null, having,
-                columnAliases);
+        return new FlatQueryShape(columns, predicate, groupByColumns, aggregates, orderBy, limit, offset,
+                computedColumns, windowFunctions, groupingSets, groupingFunctions, plainSelect.getDistinct() != null,
+                having, columnAliases);
+    }
+
+    /**
+     * {@code LIMIT n OFFSET m} -- found via differential testing against
+     * SQLite: {@code OFFSET} was parsed but then silently ignored,
+     * returning the first {@code n} rows instead of skipping {@code m}
+     * first. Scoped deliberately narrower than parsing: a real {@code
+     * OFFSET} is only ever accepted alongside both a real {@code ORDER BY}
+     * (this engine has no stable default row order to skip into without
+     * one -- standard SQL doesn't guarantee one either) and a real {@code
+     * LIMIT} (so every downstream consumer of a non-zero offset -- {@code
+     * LogicalPlanBuilder}'s {@code Limit} node, {@code SortLimitOperator},
+     * {@code CombinedQueryExecutor}, {@code SpillableSortExecutor} -- can
+     * assume a {@code Limit} node always exists whenever an offset needs
+     * applying, rather than threading offset through a second, separate
+     * "no Limit node at all" path too). Both missing-ORDER-BY and
+     * missing-LIMIT are rejected with a clear error here, not silently
+     * dropped.
+     */
+    private static long parseOffset(PlainSelect plainSelect, long limit, List<SortKey> orderBy) {
+        // jsqlparser represents "LIMIT n OFFSET m" as two independent
+        // clauses -- PlainSelect.getOffset() (a standalone Offset node,
+        // confirmed via a real parse), not Limit.getOffset() (which stays
+        // null for this syntax; that accessor belongs to the unrelated
+        // MySQL "LIMIT offset, rowCount" comma form this translator
+        // doesn't support either way).
+        if (plainSelect.getOffset() == null) {
+            return 0;
+        }
+        if (orderBy.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "OFFSET without ORDER BY is not supported yet (row order is undefined without it): " + plainSelect);
+        }
+        if (limit < 0) {
+            throw new IllegalArgumentException("OFFSET without LIMIT is not supported yet: " + plainSelect);
+        }
+        return longLiteral(plainSelect.getOffset().getOffset());
     }
 
     /** SQL engine, computed SELECT expressions increment 1: {@code +}/{@code -}/{@code *}/{@code /} only -- no scalar functions, no {@code CASE}, no string concatenation. */
@@ -1017,7 +1062,7 @@ public final class SqlQueryTranslator {
         List<String> effectiveColumnAliases = isAggregating ? List.of() : shape.columnAliases();
 
         return new SqlQuery(null, cteAlias, effectiveColumns, shape.predicate(), shape.groupByColumns(),
-                shape.aggregates(), shape.orderBy(), shape.limit(), List.of(), List.of(), null,
+                shape.aggregates(), shape.orderBy(), shape.limit(), shape.offset(), List.of(), List.of(), null,
                 shape.computedColumns(), shape.windowFunctions(), shape.groupingSets(), shape.groupingFunctions(),
                 null, recursiveCte, false, null, effectiveColumnAliases);
     }
@@ -1235,6 +1280,7 @@ public final class SqlQueryTranslator {
         if (plainSelect.getLimit() != null && plainSelect.getLimit().getRowCount() != null) {
             limit = longLiteral(plainSelect.getLimit().getRowCount());
         }
+        long offset = parseOffset(plainSelect, limit, orderBy);
 
         // Same "effective columns" convention the non-join path already uses:
         // once GROUP BY/aggregates are present, AggregateOperator's own output
@@ -1321,8 +1367,8 @@ public final class SqlQueryTranslator {
         steps.addAll(subquerySteps);
 
         return new SqlQuery(baseTable.getName(), baseAlias, effectiveColumns, perTablePredicate.get(baseAlias),
-                groupByColumns, aggregates, orderBy, limit, steps, scalarSubqueries, null, computedColumns, List.of(),
-                groupingSets, groupingFunctions, null, null, plainSelect.getDistinct() != null, having,
+                groupByColumns, aggregates, orderBy, limit, offset, steps, scalarSubqueries, null, computedColumns,
+                List.of(), groupingSets, groupingFunctions, null, null, plainSelect.getDistinct() != null, having,
                 effectiveColumnAliases);
     }
 

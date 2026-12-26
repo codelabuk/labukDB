@@ -134,9 +134,32 @@ final class SpillableSortExecutor {
 
     VectorSchemaRoot sortSpillingToDisk(List<FileScan> files, List<String> projectedColumns,
                                          List<SortKey> sortKeys, long limit, BufferAllocator allocator) throws IOException {
+        return sortSpillingToDisk(files, projectedColumns, sortKeys, limit, 0, allocator);
+    }
+
+    /**
+     * {@code offset} -- found via differential testing against SQLite:
+     * this spill path (routed to once a query has more files than {@link
+     * #MIN_FILES_FOR_SPILL}) silently dropped {@code OFFSET} the same way
+     * {@link SortLimitOperator} itself did, since it never received the
+     * value at all. Applies the same correctness argument {@link
+     * #mergeGroup}'s own javadoc already makes for {@code limit} alone,
+     * widened to cover {@code offset + limit}: a row that isn't among its
+     * own run's local top-{@code (offset + limit)} can never be in the
+     * true global top-{@code (offset + limit)} either, so every spill and
+     * merge pass truncates to {@code effectiveLimit = offset + limit}
+     * instead of {@code limit} alone -- the actual {@code offset} skip
+     * only ever happens once, in {@link #materialize}, against the one
+     * already-fully-truncated final run.
+     */
+    VectorSchemaRoot sortSpillingToDisk(List<FileScan> files, List<String> projectedColumns,
+                                         List<SortKey> sortKeys, long limit, long offset,
+                                         BufferAllocator allocator) throws IOException {
         ParquetToArrowReader reader = new ParquetToArrowReader();
         SortLimitOperator sorter = new SortLimitOperator();
         ArrowToParquetWriter writer = new ArrowToParquetWriter();
+
+        long effectiveLimit = limit < 0 ? -1 : limit + Math.max(offset, 0);
 
         Path spillDir = Files.createTempDirectory("labukdb-spill-sort-");
         int runCounter = 0;
@@ -146,7 +169,7 @@ final class SpillableSortExecutor {
             for (FileScan file : files) {
                 try (VectorSchemaRoot decoded = reader.read(file.dataFile(), allocator, projectedColumns,
                         file.residualPredicate(), file.partitionValues())) {
-                    try (VectorSchemaRoot sorted = sorter.sortAndLimit(decoded, sortKeys, limit, allocator)) {
+                    try (VectorSchemaRoot sorted = sorter.sortAndLimit(decoded, sortKeys, effectiveLimit, allocator)) {
                         List<Path> chunks = writeChunked(sorted, spillDir, "run-" + (runCounter++), writer, allocator);
                         currentRuns.add(new Run(chunks, sorted.getRowCount()));
                     }
@@ -170,14 +193,14 @@ final class SpillableSortExecutor {
                 List<Run> nextRuns = new ArrayList<>();
                 for (int i = 0; i < currentRuns.size(); i += MERGE_FAN_IN) {
                     List<Run> group = currentRuns.subList(i, Math.min(currentRuns.size(), i + MERGE_FAN_IN));
-                    Run merged = mergeGroup(group, sortKeys, limit, allocator, reader, writer, spillDir,
+                    Run merged = mergeGroup(group, sortKeys, effectiveLimit, allocator, reader, writer, spillDir,
                             "run-" + (runCounter++));
                     nextRuns.add(merged);
                 }
                 currentRuns = nextRuns;
             }
 
-            return materialize(currentRuns.get(0), reader, allocator);
+            return materialize(currentRuns.get(0), reader, allocator, Math.max(offset, 0));
         } finally {
             deleteRecursively(spillDir);
         }
@@ -332,8 +355,18 @@ final class SpillableSortExecutor {
         }
     }
 
-    /** Reads {@code run}'s chunk files back into memory, concatenated into one combined root -- the one place this class materializes a complete result, unavoidable given every method here returning a caller-owned {@link VectorSchemaRoot} (see this class's own javadoc). */
-    private static VectorSchemaRoot materialize(Run run, ParquetToArrowReader reader, BufferAllocator allocator) throws IOException {
+    /**
+     * Reads {@code run}'s chunk files back into memory, concatenated into
+     * one combined root -- the one place this class materializes a
+     * complete result, unavoidable given every method here returning a
+     * caller-owned {@link VectorSchemaRoot} (see this class's own
+     * javadoc). {@code run} is already truncated to at most {@code offset
+     * + limit} rows by every spill/merge pass (see {@link
+     * #sortSpillingToDisk}'s own javadoc), so {@code offset} only needs a
+     * final slice here, never another truncation.
+     */
+    private static VectorSchemaRoot materialize(Run run, ParquetToArrowReader reader, BufferAllocator allocator,
+                                                  long offset) throws IOException {
         VectorSchemaRoot combined = null;
         try {
             for (Path chunkFile : run.chunkFiles()) {
@@ -345,7 +378,14 @@ final class SpillableSortExecutor {
                     VectorSchemaRootAppender.append(combined, chunk);
                 }
             }
-            return combined;
+            if (offset <= 0) {
+                return combined;
+            }
+            int effectiveOffset = (int) Math.min(offset, combined.getRowCount());
+            VectorSchemaRoot skipped = sliceRows(combined, effectiveOffset, combined.getRowCount(), allocator);
+            combined.close();
+            combined = null;
+            return skipped;
         } catch (IOException | RuntimeException e) {
             if (combined != null) {
                 combined.close();

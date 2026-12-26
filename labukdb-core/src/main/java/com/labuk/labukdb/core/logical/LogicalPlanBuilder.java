@@ -50,7 +50,7 @@ public final class LogicalPlanBuilder {
                 plan = new Sort(plan, query.orderBy());
             }
             if (query.limit() >= 0) {
-                plan = new Limit(plan, query.limit());
+                plan = new Limit(plan, query.limit(), query.offset());
             }
         }
         // SQL engine, computed SELECT expressions increment 1 / window
@@ -124,7 +124,7 @@ public final class LogicalPlanBuilder {
             plan = new Sort(plan, query.orderBy());
         }
         if (query.limit() >= 0) {
-            plan = new Limit(plan, query.limit());
+            plan = new Limit(plan, query.limit(), query.offset());
         }
         return new Project(plan, query.columns(), List.of());
     }

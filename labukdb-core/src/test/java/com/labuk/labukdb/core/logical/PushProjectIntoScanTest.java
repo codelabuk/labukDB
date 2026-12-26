@@ -80,7 +80,7 @@ class PushProjectIntoScanTest {
         LogicalPlan join = new Join(new TableScan("orders", null, null), new TableScan("customers", null, null),
                 List.of(new JoinKey("customer_id", "id")), JoinType.INNER);
         LogicalPlan plan = new Project(
-                new Limit(new Sort(join, List.of(new SortKey("b.region", false))), 5),
+                new Limit(new Sort(join, List.of(new SortKey("b.region", false))), 5, 0),
                 List.of("a.service", "b.region"), List.of());
 
         LogicalPlan result = new PushProjectIntoScan().apply(plan);

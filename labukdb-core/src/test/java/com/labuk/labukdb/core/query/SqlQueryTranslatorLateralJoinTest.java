@@ -133,6 +133,23 @@ class SqlQueryTranslatorLateralJoinTest {
     }
 
     @Test
+    void offsetInsideLateralSubqueryOwnLimit_rejectedWithClearError() {
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> SqlQueryTranslator.translate(
+                "SELECT c.name, o.amount FROM customers c, LATERAL "
+                        + "(SELECT amount FROM orders o WHERE o.customer_id = c.id ORDER BY o.amount LIMIT 3 OFFSET 1) o"));
+        assertTrue(ex.getMessage().contains("OFFSET inside a LATERAL subquery"), ex.getMessage());
+    }
+
+    @Test
+    void offsetOnOuterQueryCombinedWithLateral_rejectedWithClearError() {
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> SqlQueryTranslator.translate(
+                "SELECT c.name, o.amount FROM customers c, LATERAL "
+                        + "(SELECT amount FROM orders o WHERE o.customer_id = c.id LIMIT 3) o "
+                        + "ORDER BY o.amount DESC LIMIT 5 OFFSET 1"));
+        assertTrue(ex.getMessage().contains("OFFSET combined with a LATERAL join"), ex.getMessage());
+    }
+
+    @Test
     void outerOrderByAndLimit_appliedAfterLateralExpansion() {
         SqlQuery query = SqlQueryTranslator.translate(
                 "SELECT c.name, o.amount FROM customers c, LATERAL "

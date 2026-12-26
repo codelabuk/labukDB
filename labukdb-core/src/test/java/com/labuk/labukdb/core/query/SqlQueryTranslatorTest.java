@@ -91,6 +91,43 @@ class SqlQueryTranslatorTest {
         assertEquals(3, query.limit());
     }
 
+    /**
+     * {@code OFFSET} -- found via differential testing against SQLite:
+     * {@code LIMIT n OFFSET m} was parsed but {@code OFFSET} silently
+     * dropped, returning the first {@code n} rows instead of skipping
+     * {@code m} of them first.
+     */
+    @Test
+    void orderByLimitOffset_parsesOffset() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT amount FROM logs ORDER BY amount DESC LIMIT 3 OFFSET 2");
+
+        assertEquals(3, query.limit());
+        assertEquals(2, query.offset());
+    }
+
+    @Test
+    void orderByLimit_noOffsetClause_offsetDefaultsToZero() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT amount FROM logs ORDER BY amount DESC LIMIT 3");
+
+        assertEquals(0, query.offset());
+    }
+
+    @Test
+    void offsetWithoutOrderBy_rejectedWithClearError() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT amount FROM logs LIMIT 3 OFFSET 2"));
+        assertTrue(e.getMessage().contains("OFFSET without ORDER BY"), e.getMessage());
+    }
+
+    @Test
+    void offsetWithoutLimit_rejectedWithClearError() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> SqlQueryTranslator.translate("SELECT amount FROM logs ORDER BY amount OFFSET 2"));
+        assertTrue(e.getMessage().contains("OFFSET without LIMIT"), e.getMessage());
+    }
+
     @Test
     void groupByOrderByLimit_allTogether() {
         SqlQuery query = SqlQueryTranslator.translate(
@@ -370,6 +407,17 @@ class SqlQueryTranslatorTest {
         assertEquals(List.of("a.service", "b.region"), query.columns());
         assertEquals(List.of(new SortKey("b.region", false)), query.orderBy());
         assertEquals(5L, query.limit());
+    }
+
+    /** {@code OFFSET} combined with a JOIN -- found via differential testing against SQLite (two of the Lab's own repro shapes: "left join, limit n, offset, order by" and "join, limit n, offset, order by"). */
+    @Test
+    void joinWithOrderByLimitOffset_parsesOffset() {
+        SqlQuery query = SqlQueryTranslator.translate(
+                "SELECT a.service, b.region FROM orders a JOIN customers b "
+                        + "ON a.customer_id = b.id ORDER BY b.region DESC LIMIT 5 OFFSET 2");
+
+        assertEquals(5L, query.limit());
+        assertEquals(2L, query.offset());
     }
 
     @Test

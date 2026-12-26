@@ -135,6 +135,60 @@ class SortLimitOperatorTest {
         }
     }
 
+    /**
+     * {@code offset} -- found via differential testing against SQLite:
+     * {@code LIMIT n OFFSET m} silently ignored {@code OFFSET}, returning
+     * the first {@code n} rows instead of skipping {@code m} of them first.
+     */
+    @Test
+    void offset_skipsFirstNRowsAfterSort() {
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot input = buildBatch(allocator,
+                     new String[] {"a", "b", "c", "d", "e"}, new long[] {50, 10, 40, 20, 30})) {
+            try (VectorSchemaRoot result = new SortLimitOperator().sortAndLimit(
+                    input, List.of(new SortKey("amount", false)), 3, 2, allocator)) {
+                assertEquals(3, result.getRowCount());
+                assertEquals(List.of(30L, 20L, 10L), amountsOf(result),
+                        "sorted descending is 50,40,30,20,10 -- OFFSET 2 skips 50,40, LIMIT 3 keeps 30,20,10");
+            }
+        }
+    }
+
+    @Test
+    void offset_pastEndOfInput_returnsZeroRows() {
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot input = buildBatch(allocator, new String[] {"a", "b"}, new long[] {2, 1})) {
+            try (VectorSchemaRoot result = new SortLimitOperator().sortAndLimit(
+                    input, List.of(new SortKey("amount", true)), 5, 10, allocator)) {
+                assertEquals(0, result.getRowCount());
+            }
+        }
+    }
+
+    @Test
+    void offset_withNoExplicitLimit_returnsEverythingAfterOffset() {
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot input = buildBatch(allocator,
+                     new String[] {"a", "b", "c"}, new long[] {30, 10, 20})) {
+            try (VectorSchemaRoot result = new SortLimitOperator().sortAndLimit(
+                    input, List.of(new SortKey("amount", true)), -1, 1, allocator)) {
+                assertEquals(List.of(20L, 30L), amountsOf(result));
+            }
+        }
+    }
+
+    @Test
+    void zeroOffset_fourArgOverload_unaffectedByNewOverload() {
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot input = buildBatch(allocator,
+                     new String[] {"a", "b", "c"}, new long[] {30, 10, 20})) {
+            try (VectorSchemaRoot result = new SortLimitOperator().sortAndLimit(
+                    input, List.of(new SortKey("amount", true)), 2, allocator)) {
+                assertEquals(List.of(10L, 20L), amountsOf(result));
+            }
+        }
+    }
+
     @Test
     void composedWithAggregateOperator_topGroupsByTotalDescending() {
         try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);

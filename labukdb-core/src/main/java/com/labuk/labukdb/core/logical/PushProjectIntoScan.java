@@ -121,7 +121,7 @@ public final class PushProjectIntoScan implements OptimizerRule {
             return new Sort(pushInto(sort.input(), columns), sort.sortKeys());
         }
         if (plan instanceof Limit limit) {
-            return new Limit(pushInto(limit.input(), columns), limit.limit());
+            return new Limit(pushInto(limit.input(), columns), limit.limit(), limit.offset());
         }
         // Join: deliberately NOT pushed into (see class javadoc) -- returned
         // unchanged, so both sides keep requestedColumns == null ("decode everything").

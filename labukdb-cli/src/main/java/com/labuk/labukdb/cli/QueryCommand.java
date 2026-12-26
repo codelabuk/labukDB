@@ -235,10 +235,11 @@ final class QueryCommand {
                         : resolved.sort() != null ? resolved.sort().sortKeys() : List.of();
                 long limitValue = deferSortLimit ? -1
                         : resolved.limit() != null ? resolved.limit().limit() : -1;
+                long offsetValue = deferSortLimit || resolved.limit() == null ? 0 : resolved.limit().offset();
 
                 try (VectorSchemaRoot combined = new CombinedQueryExecutor().execute(resolved.files(),
                         resolved.columns(), groupByColumns, groupingSets, aggregates, groupingFunctions,
-                        sortKeys, limitValue, allocator)) {
+                        sortKeys, limitValue, offsetValue, allocator)) {
                     VectorSchemaRoot result = hasComputedColumns
                             ? new ComputedColumnOperator().project(combined, query.columns(), query.computedColumns(), allocator)
                             : combined;
@@ -263,7 +264,7 @@ final class QueryCommand {
                             // this already-HAVING-filtered result in turn.
                             if (!distinct && (!query.orderBy().isEmpty() || query.limit() >= 0)) {
                                 VectorSchemaRoot sorted = new SortLimitOperator()
-                                        .sortAndLimit(filtered, query.orderBy(), query.limit(), allocator);
+                                        .sortAndLimit(filtered, query.orderBy(), query.limit(), query.offset(), allocator);
                                 filtered.close();
                                 result = sorted;
                             }
@@ -278,7 +279,7 @@ final class QueryCommand {
                             // so ORDER BY/LIMIT is skipped here and left to it.
                             if (!distinct && (!query.orderBy().isEmpty() || query.limit() >= 0)) {
                                 VectorSchemaRoot sorted = new SortLimitOperator()
-                                        .sortAndLimit(windowed, query.orderBy(), query.limit(), allocator);
+                                        .sortAndLimit(windowed, query.orderBy(), query.limit(), query.offset(), allocator);
                                 windowed.close();
                                 result = sorted;
                             }
@@ -297,7 +298,7 @@ final class QueryCommand {
                             result = deduped;
                             if (!query.orderBy().isEmpty() || query.limit() >= 0) {
                                 VectorSchemaRoot sorted = new SortLimitOperator()
-                                        .sortAndLimit(deduped, query.orderBy(), query.limit(), allocator);
+                                        .sortAndLimit(deduped, query.orderBy(), query.limit(), query.offset(), allocator);
                                 deduped.close();
                                 result = sorted;
                             }
@@ -401,7 +402,7 @@ final class QueryCommand {
 
     private static SqlQuery withJoins(SqlQuery query, List<SqlQuery.JoinStep> newJoins) {
         return new SqlQuery(query.table(), query.baseAlias(), query.columns(), query.predicate(),
-                query.groupByColumns(), query.aggregates(), query.orderBy(), query.limit(), newJoins,
+                query.groupByColumns(), query.aggregates(), query.orderBy(), query.limit(), query.offset(), newJoins,
                 query.scalarSubqueries(), query.derivedFrom(), query.computedColumns(), query.windowFunctions(),
                 query.groupingSets(), query.groupingFunctions(), query.lateralJoin(), query.recursiveCte(),
                 query.distinct(), query.having(), query.columnAliases());
@@ -518,9 +519,10 @@ final class QueryCommand {
         }
 
         return Optional.of(new SqlQuery(query.table(), finalBaseAlias, finalColumns, newBasePredicate,
-                finalGroupBy, finalAggregates, finalOrderBy, query.limit(), newSteps, List.of(), query.derivedFrom(),
-                finalComputedColumns, query.windowFunctions(), finalGroupingSets, finalGroupingFunctions,
-                query.lateralJoin(), query.recursiveCte(), query.distinct(), finalHaving, query.columnAliases()));
+                finalGroupBy, finalAggregates, finalOrderBy, query.limit(), query.offset(), newSteps, List.of(),
+                query.derivedFrom(), finalComputedColumns, query.windowFunctions(), finalGroupingSets,
+                finalGroupingFunctions, query.lateralJoin(), query.recursiveCte(), query.distinct(), finalHaving,
+                query.columnAliases()));
     }
 
     private static List<String> stripAliases(List<String> qualifiedNames) {
@@ -640,9 +642,10 @@ final class QueryCommand {
         List<AggregateSpec> aggregates = resolved.aggregate() != null ? resolved.aggregate().aggregates() : List.of();
         List<SortKey> sortKeys = resolved.sort() != null ? resolved.sort().sortKeys() : List.of();
         long limitValue = resolved.limit() != null ? resolved.limit().limit() : -1;
+        long offsetValue = resolved.limit() != null ? resolved.limit().offset() : 0;
 
         try (VectorSchemaRoot result = new CombinedQueryExecutor().execute(resolved.files(), resolved.columns(),
-                groupByColumns, aggregates, sortKeys, limitValue, allocator)) {
+                groupByColumns, List.of(), aggregates, List.of(), sortKeys, limitValue, offsetValue, allocator)) {
             if (result.getRowCount() == 0) {
                 return null;
             }
@@ -1037,7 +1040,8 @@ final class QueryCommand {
             if (execution.sort() != null || execution.limit() != null) {
                 List<SortKey> sortKeys = execution.sort() != null ? execution.sort().sortKeys() : List.of();
                 long limitValue = execution.limit() != null ? execution.limit().limit() : -1;
-                VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(current, sortKeys, limitValue, allocator);
+                long offsetValue = execution.limit() != null ? execution.limit().offset() : 0;
+                VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(current, sortKeys, limitValue, offsetValue, allocator);
                 current.close();
                 current = sorted;
             }
@@ -1218,9 +1222,10 @@ final class QueryCommand {
         List<GroupingSpec> groupingFunctions = resolved.aggregate() != null ? resolved.aggregate().groupingFunctions() : List.of();
         List<SortKey> sortKeys = resolved.sort() != null ? resolved.sort().sortKeys() : List.of();
         long limitValue = resolved.limit() != null ? resolved.limit().limit() : -1;
+        long offsetValue = resolved.limit() != null ? resolved.limit().offset() : 0;
 
         VectorSchemaRoot result = new CombinedQueryExecutor().execute(resolved.files(), resolved.columns(),
-                groupByColumns, groupingSets, aggregates, groupingFunctions, sortKeys, limitValue, allocator);
+                groupByColumns, groupingSets, aggregates, groupingFunctions, sortKeys, limitValue, offsetValue, allocator);
         if (result == null) {
             return Optional.empty();
         }
@@ -1323,7 +1328,8 @@ final class QueryCommand {
             if (execution.sort() != null || execution.limit() != null) {
                 List<SortKey> sortKeys = execution.sort() != null ? execution.sort().sortKeys() : List.of();
                 long limitValue = execution.limit() != null ? execution.limit().limit() : -1;
-                VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(current, sortKeys, limitValue, allocator);
+                long offsetValue = execution.limit() != null ? execution.limit().offset() : 0;
+                VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(current, sortKeys, limitValue, offsetValue, allocator);
                 current.close();
                 current = sorted;
             }
@@ -1536,7 +1542,7 @@ final class QueryCommand {
             }
 
             if (!query.orderBy().isEmpty() || query.limit() >= 0) {
-                VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(current, query.orderBy(), query.limit(), allocator);
+                VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(current, query.orderBy(), query.limit(), query.offset(), allocator);
                 current.close();
                 current = sorted;
             }
@@ -1602,7 +1608,7 @@ final class QueryCommand {
         }
 
         SqlQuery outerMaterializationQuery = new SqlQuery(query.table(), null, List.copyOf(outerColumnsNeeded),
-                query.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
+                query.predicate(), List.of(), List.of(), List.of(), -1, 0, List.of(), List.of(), null,
                 List.of(), List.of(), List.of(), List.of(), null, null, false, null, null);
         Optional<VectorSchemaRoot> outerResult = materializeForUnion(outerMaterializationQuery, catalog, parsed, allocator);
         if (outerResult.isEmpty()) {
@@ -1630,7 +1636,7 @@ final class QueryCommand {
                 innerColumnsNeeded.add(k.column());
             }
             SqlQuery innerMaterializationQuery = new SqlQuery(innerQuery.table(), null, List.copyOf(innerColumnsNeeded),
-                    innerQuery.predicate(), List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
+                    innerQuery.predicate(), List.of(), List.of(), List.of(), -1, 0, List.of(), List.of(), null,
                     List.of(), List.of(), List.of(), List.of(), null, null, false, null, null);
             Optional<VectorSchemaRoot> innerResult = materializeForUnion(innerMaterializationQuery, catalog, parsed, allocator);
             if (innerResult.isEmpty()) {
@@ -1881,7 +1887,7 @@ final class QueryCommand {
 
         SqlQuery realSideQuery = new SqlQuery(realTableName, null, List.copyOf(realColumnsNeeded),
                 baseIsCte ? step.rightPredicate() : recursiveQuery.predicate(),
-                List.of(), List.of(), List.of(), -1, List.of(), List.of(), null,
+                List.of(), List.of(), List.of(), -1, 0, List.of(), List.of(), null,
                 List.of(), List.of(), List.of(), List.of(), null, null, false, null, null);
         Optional<VectorSchemaRoot> realSideResult = materializeForUnion(realSideQuery, catalog, parsed, allocator);
         if (realSideResult.isEmpty()) {

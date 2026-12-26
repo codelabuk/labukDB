@@ -29,6 +29,19 @@ import java.util.List;
  *                   {@code joins} is non-empty (unqualified single-table
  *                   queries have no alias concept); {@code null} otherwise.
  * @param limit {@code -1} means no {@code LIMIT} clause was present.
+ * @param offset {@code OFFSET n} -- {@code 0} when absent (indistinguishable
+ *              from an explicit {@code OFFSET 0}, which is observably the
+ *              same thing). {@code SqlQueryTranslator} only ever produces a
+ *              non-zero value alongside both a real {@code ORDER BY} and a
+ *              real {@code LIMIT} in the same query -- an {@code OFFSET}
+ *              with no {@code ORDER BY} has no well-defined row order to
+ *              skip into (this engine has no stable default order), and an
+ *              {@code OFFSET} with no {@code LIMIT} is rejected too, rather
+ *              than attempted; both are translation-time errors, not a
+ *              silently dropped {@code OFFSET}. Found via differential
+ *              testing against SQLite -- {@code LIMIT n OFFSET m} was
+ *              parsed but {@code OFFSET} silently ignored, returning the
+ *              first {@code n} rows instead of skipping {@code m} first.
  * @param joins empty for every non-join query (every field above keeps
  *              meaning exactly what it already did, and {@code predicate}
  *              is the whole query's {@code WHERE}). Non-empty for a join
@@ -212,7 +225,7 @@ import java.util.List;
  */
 public record SqlQuery(String table, String baseAlias, List<String> columns, Predicate predicate,
                         List<String> groupByColumns, List<AggregateSpec> aggregates,
-                        List<SortKey> orderBy, long limit, List<JoinStep> joins,
+                        List<SortKey> orderBy, long limit, long offset, List<JoinStep> joins,
                         List<ScalarSubquery> scalarSubqueries, SqlQuery derivedFrom,
                         List<ComputedColumnSpec> computedColumns, List<WindowFunctionSpec> windowFunctions,
                         List<List<String>> groupingSets, List<GroupingSpec> groupingFunctions,

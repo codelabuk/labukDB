@@ -26,11 +26,33 @@ public final class SortLimitOperator {
 
     public VectorSchemaRoot sortAndLimit(VectorSchemaRoot input, List<SortKey> sortKeys, long limit,
                                           BufferAllocator allocator) {
+        return sortAndLimit(input, sortKeys, limit, 0, allocator);
+    }
+
+    /**
+     * {@code offset} -- found via differential testing against SQLite:
+     * {@code LIMIT n OFFSET m} silently ignored {@code OFFSET}, returning
+     * the first {@code n} rows instead of skipping {@code m} of them
+     * first. {@code SqlQueryTranslator} only ever passes a non-zero {@code
+     * offset} alongside a real {@code sortKeys}/{@code limit} (see {@code
+     * SqlQuery#offset}'s own javadoc for why); every other existing caller
+     * keeps calling the 4-arg overload above, which delegates here with
+     * {@code offset == 0} and is completely unaffected.
+     */
+    public VectorSchemaRoot sortAndLimit(VectorSchemaRoot input, List<SortKey> sortKeys, long limit, long offset,
+                                          BufferAllocator allocator) {
         int rowCount = input.getRowCount();
 
         try (IntVector indices = sortedIndices(input, sortKeys, allocator)) {
-            long effectiveLimit = limit <= 0 ? rowCount : Math.min(limit, rowCount);
-            return project(input, indices, (int) effectiveLimit, allocator);
+            int effectiveOffset = (int) Math.min(Math.max(offset, 0), rowCount);
+            int remaining = rowCount - effectiveOffset;
+            // Deliberately keeps "limit <= 0 means unlimited" as-is
+            // (bug table/Lab issue #3's own, separate, not-yet-addressed
+            // bug) -- just relative to what's left after skipping the
+            // offset, same as the pre-existing no-offset behavior relative
+            // to rowCount.
+            long effectiveLimit = limit <= 0 ? remaining : Math.min(limit, remaining);
+            return project(input, indices, effectiveOffset, (int) effectiveLimit, allocator);
         }
     }
 
@@ -198,11 +220,12 @@ public final class SortLimitOperator {
         return comparator;
     }
 
-    private VectorSchemaRoot project(VectorSchemaRoot input, IntVector sortedIndices, int limit, BufferAllocator allocator) {
+    private VectorSchemaRoot project(VectorSchemaRoot input, IntVector sortedIndices, int offset, int limit,
+                                      BufferAllocator allocator) {
         VectorSchemaRoot result = VectorSchemaRoot.create(input.getSchema(), allocator);
         result.allocateNew();
         for (int outRow = 0; outRow < limit; outRow++) {
-            int sourceRow = sortedIndices.get(outRow);
+            int sourceRow = sortedIndices.get(offset + outRow);
             for (FieldVector outVector : result.getFieldVectors()) {
                 FieldVector sourceVector = input.getVector(outVector.getField().getName());
                 outVector.copyFromSafe(sourceRow, outRow, sourceVector);

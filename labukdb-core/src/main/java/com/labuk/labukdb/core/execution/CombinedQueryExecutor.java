@@ -69,7 +69,7 @@ public final class CombinedQueryExecutor {
                                      List<SortKey> sortKeys, long limit,
                                      BufferAllocator allocator) throws IOException {
         return execute(files, projectedColumns, groupByColumns, List.of(), aggregates, List.of(),
-                sortKeys, limit, allocator);
+                sortKeys, limit, 0, allocator);
     }
 
     /**
@@ -88,6 +88,26 @@ public final class CombinedQueryExecutor {
                                      List<AggregateSpec> aggregates, List<GroupingSpec> groupingFunctions,
                                      List<SortKey> sortKeys, long limit,
                                      BufferAllocator allocator) throws IOException {
+        return execute(files, projectedColumns, groupByColumns, groupingSets, aggregates, groupingFunctions,
+                sortKeys, limit, 0, allocator);
+    }
+
+    /**
+     * {@code offset} -- found via differential testing against SQLite:
+     * {@code LIMIT n OFFSET m} was parsed but {@code OFFSET} silently
+     * dropped, since neither this method nor anything it called ever
+     * received the value at all. {@code SqlQueryTranslator} only ever
+     * passes a non-zero {@code offset} alongside a real {@code sortKeys}/
+     * {@code limit} (see {@code SqlQuery#offset}'s own javadoc); every
+     * other existing caller keeps calling one of the overloads above,
+     * which delegate here with {@code offset == 0} and are completely
+     * unaffected.
+     */
+    public VectorSchemaRoot execute(List<FileScan> files, List<String> projectedColumns,
+                                     List<String> groupByColumns, List<List<String>> groupingSets,
+                                     List<AggregateSpec> aggregates, List<GroupingSpec> groupingFunctions,
+                                     List<SortKey> sortKeys, long limit, long offset,
+                                     BufferAllocator allocator) throws IOException {
         // Status-table item #53: a plain (no GROUP BY/aggregate) ORDER BY
         // over enough files to risk not fitting in memory at once skips
         // this method's own "combine everything, then sort" path entirely
@@ -95,7 +115,7 @@ public final class CombinedQueryExecutor {
         // why GROUP BY/aggregate queries are explicitly excluded here.
         if (groupByColumns.isEmpty() && aggregates.isEmpty() && groupingSets.isEmpty()
                 && !sortKeys.isEmpty() && files.size() > SpillableSortExecutor.MIN_FILES_FOR_SPILL) {
-            return new SpillableSortExecutor().sortSpillingToDisk(files, projectedColumns, sortKeys, limit, allocator);
+            return new SpillableSortExecutor().sortSpillingToDisk(files, projectedColumns, sortKeys, limit, offset, allocator);
         }
 
         VectorSchemaRoot current = null;
@@ -123,9 +143,9 @@ public final class CombinedQueryExecutor {
                 current.close();
                 current = aggregated;
             }
-            if (!sortKeys.isEmpty() || limit >= 0) {
+            if (!sortKeys.isEmpty() || limit >= 0 || offset > 0) {
                 VectorSchemaRoot sorted = new SortLimitOperator().sortAndLimit(
-                        current, sortKeys, limit, allocator);
+                        current, sortKeys, limit, offset, allocator);
                 current.close();
                 current = sorted;
             }

@@ -37,7 +37,7 @@ public final class PushFilterIntoScan implements OptimizerRule {
             return new Sort(apply(sort.input()), sort.sortKeys());
         }
         if (plan instanceof Limit limit) {
-            return new Limit(apply(limit.input()), limit.limit());
+            return new Limit(apply(limit.input()), limit.limit(), limit.offset());
         }
         if (plan instanceof Project project) {
             return new Project(apply(project.input()), project.columns(), project.extraColumnsNeeded());

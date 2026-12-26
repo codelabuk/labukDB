@@ -210,6 +210,48 @@ class SpillableSortExecutorTest {
         }
     }
 
+    /**
+     * {@code offset} -- found via differential testing against SQLite:
+     * {@code LIMIT n OFFSET m} silently ignored {@code OFFSET} on this
+     * spill path too, since it never received the value. Same global-
+     * top-N-spans-multiple-files fixture as {@link
+     * #globalLimitCorrectness_spansMultipleFiles_viaCombinedQueryExecutor}
+     * above, offset into the middle of it.
+     */
+    @Test
+    void offset_globalTopNSpansMultipleFiles_viaCombinedQueryExecutor(@TempDir Path dir) throws Exception {
+        List<FileScan> files = new ArrayList<>();
+        files.add(scanOf(writeFile(dir, "f0.parquet", 50, 10, 5)));
+        files.add(scanOf(writeFile(dir, "f1.parquet", 45, 42, 1)));
+        files.add(scanOf(writeFile(dir, "f2.parquet", 8)));
+        files.add(scanOf(writeFile(dir, "f3.parquet", 7)));
+        files.add(scanOf(writeFile(dir, "f4.parquet", 6)));
+        assertTrue(files.size() > SpillableSortExecutor.MIN_FILES_FOR_SPILL, "fixture must actually cross the spill threshold");
+
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot result = new CombinedQueryExecutor().execute(
+                     files, List.of("value"), List.of(), List.of(), List.of(), List.of(),
+                     List.of(new SortKey("value", false)), 3, 1, allocator)) {
+            assertEquals(3, result.getRowCount());
+            assertArrayEquals(new long[]{45, 42, 10}, readValues(result),
+                    "global descending order is 50,45,42,10,8,7,6,5,1 -- OFFSET 1 skips 50, LIMIT 3 keeps 45,42,10");
+        }
+    }
+
+    @Test
+    void offset_pastEndOfAllRuns_returnsZeroRows_viaSpillPathDirectly(@TempDir Path dir) throws Exception {
+        List<FileScan> files = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            files.add(scanOf(writeFile(dir, "f" + i + ".parquet", i)));
+        }
+
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot result = new SpillableSortExecutor().sortSpillingToDisk(
+                     files, List.of("value"), List.of(new SortKey("value", true)), 3, 10, allocator)) {
+            assertEquals(0, result.getRowCount());
+        }
+    }
+
     @Test
     void belowThreshold_fewFiles_doesNotRouteToSpillPath_stillCorrect(@TempDir Path dir) throws Exception {
         List<FileScan> files = new ArrayList<>();
