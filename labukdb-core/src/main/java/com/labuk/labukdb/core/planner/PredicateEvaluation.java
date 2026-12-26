@@ -88,31 +88,33 @@ public final class PredicateEvaluation {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static boolean compareExact(Object actual, ComparisonOp op, Comparable<?> literal) {
-        Comparable coerced = coerce(actual, literal);
+        Comparable<?> effectiveLiteral = widenLiteralIfNeeded(literal, actual);
+        Comparable coerced = coerce(actual, effectiveLiteral);
         if (coerced == null) {
             return true;
         }
-        return applyOp(coerced.compareTo(literal), op);
+        return applyOp(coerced.compareTo(effectiveLiteral), op);
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static boolean mightMatchRange(Object minRaw, Object maxRaw, ComparisonOp op, Comparable<?> literal) {
-        Comparable min = coerce(minRaw, literal);
-        Comparable max = coerce(maxRaw, literal);
+        Comparable<?> effectiveLiteral = widenLiteralIfNeeded(literal, minRaw, maxRaw);
+        Comparable min = coerce(minRaw, effectiveLiteral);
+        Comparable max = coerce(maxRaw, effectiveLiteral);
         if (min == null || max == null) {
             return true;
         }
         switch (op) {
             case EQ:
-                return min.compareTo(literal) <= 0 && max.compareTo(literal) >= 0;
+                return min.compareTo(effectiveLiteral) <= 0 && max.compareTo(effectiveLiteral) >= 0;
             case LT:
-                return min.compareTo(literal) < 0;
+                return min.compareTo(effectiveLiteral) < 0;
             case LTE:
-                return min.compareTo(literal) <= 0;
+                return min.compareTo(effectiveLiteral) <= 0;
             case GT:
-                return max.compareTo(literal) > 0;
+                return max.compareTo(effectiveLiteral) > 0;
             case GTE:
-                return max.compareTo(literal) >= 0;
+                return max.compareTo(effectiveLiteral) >= 0;
             case NEQ:
             default:
                 // A range can only fail to satisfy NEQ if min == max == literal
@@ -121,6 +123,49 @@ public final class PredicateEvaluation {
                 // casing for how rarely it prunes anything.
                 return true;
         }
+    }
+
+    /**
+     * A whole-number literal (parsed as {@code Long} from SQL text with no
+     * decimal point, e.g. {@code score > 0} or {@code correct IN (1, 2)})
+     * must not silently truncate a decimal actual value down to {@code Long}
+     * precision just to compare against it -- that's exactly backwards:
+     * {@code 0.5.longValue() == 0} falsely equals a literal {@code 0};
+     * {@code 1.5}/{@code 2.5} both truncate to {@code 1}/{@code 2} and
+     * falsely match {@code = 1}/{@code IN (1, 2)}. Found via differential
+     * testing against SQLite -- "score > 0" on a DOUBLE column
+     * returned 0 rows, and "correct = 1"/"correct IN (1, 2)" matched 1.5/2.5
+     * too, both fixed by this same widening.
+     * <p>
+     * When any actual/stats value involved is decimal-typed, widen the
+     * {@code Long} literal to a {@code Double} instead, so the comparison
+     * happens in the wider type -- the direction {@link #coerce} already
+     * handles correctly (a {@code Double} literal against a {@code Long}
+     * actual already widens the actual up, never truncates it down). This
+     * only ever widens a {@code Long} literal; every other literal type is
+     * returned unchanged.
+     */
+    private static Comparable<?> widenLiteralIfNeeded(Comparable<?> literal, Object... actuals) {
+        if (!(literal instanceof Long longLiteral)) {
+            return literal;
+        }
+        for (Object actual : actuals) {
+            if (isDecimalTyped(actual)) {
+                return longLiteral.doubleValue();
+            }
+        }
+        return literal;
+    }
+
+    private static boolean isDecimalTyped(Object actual) {
+        if (actual instanceof Float || actual instanceof Double) {
+            return true;
+        }
+        if (actual instanceof String s) {
+            String trimmed = s.trim();
+            return trimmed.indexOf('.') >= 0 || trimmed.indexOf('e') >= 0 || trimmed.indexOf('E') >= 0;
+        }
+        return false;
     }
 
     private static boolean applyOp(int cmp, ComparisonOp op) {
