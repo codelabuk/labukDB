@@ -267,4 +267,18 @@ class SpillableSortExecutorTest {
             assertArrayEquals(new long[]{1, 2, 3}, readValues(result));
         }
     }
+
+    @Test
+    void limitZero_manyFiles_returnsZeroRows(@TempDir Path dir) throws Exception {
+        List<FileScan> files = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            files.add(scanOf(writeFile(dir, "f" + i + ".parquet", i)));
+        }
+        assertTrue(files.size() > SpillableSortExecutor.MIN_FILES_FOR_SPILL, "fixture must cross the spill threshold");
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot result = new CombinedQueryExecutor().execute(files, List.of("value"), List.of(), List.of(), List.of(), List.of(),
+                     List.of(new SortKey("value", true)), 0, allocator)) {
+            assertEquals(0, result.getRowCount());
+        }
+    }
 }

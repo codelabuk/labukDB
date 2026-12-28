@@ -46,12 +46,8 @@ public final class SortLimitOperator {
         try (IntVector indices = sortedIndices(input, sortKeys, allocator)) {
             int effectiveOffset = (int) Math.min(Math.max(offset, 0), rowCount);
             int remaining = rowCount - effectiveOffset;
-            // Deliberately keeps "limit <= 0 means unlimited" as-is
-            // (bug table/Lab issue #3's own, separate, not-yet-addressed
-            // bug) -- just relative to what's left after skipping the
-            // offset, same as the pre-existing no-offset behavior relative
-            // to rowCount.
-            long effectiveLimit = limit <= 0 ? remaining : Math.min(limit, remaining);
+            // limit < 0 means "no limit"; 0 is a real limit (zero rows).
+            long effectiveLimit = limit < 0 ? remaining : Math.min(limit, remaining);
             return project(input, indices, effectiveOffset, (int) effectiveLimit, allocator);
         }
     }

@@ -16,7 +16,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SortLimitOperatorTest {
 
@@ -96,18 +97,6 @@ class SortLimitOperatorTest {
                     input, List.of(new SortKey("amount", false)), 3, allocator)) {
                 assertEquals(3, result.getRowCount());
                 assertEquals(List.of(50L, 40L, 30L), amountsOf(result), "top 3 by amount descending, not the first 3 rows");
-            }
-        }
-    }
-
-    @Test
-    void limitZeroOrNegative_returnsEverythingSorted() {
-        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
-             VectorSchemaRoot input = buildBatch(allocator, new String[] {"a", "b"}, new long[] {2, 1})) {
-            try (VectorSchemaRoot result = new SortLimitOperator().sortAndLimit(
-                    input, List.of(new SortKey("amount", true)), 0, allocator)) {
-                assertEquals(2, result.getRowCount());
-                assertEquals(List.of(1L, 2L), amountsOf(result));
             }
         }
     }
@@ -212,6 +201,38 @@ class SortLimitOperatorTest {
                 assertEquals("auth", new String(serviceOut.get(1), StandardCharsets.UTF_8));
                 assertEquals(35.0, totalOut.get(1)); // 10+20+5
             }
+        }
+    }
+
+
+    @Test
+    void limitNegative_returnsEverythingSorted() {
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot input = buildBatch(allocator, new String[] {"a", "b"}, new long[] {2, 1});
+             VectorSchemaRoot result = new SortLimitOperator().sortAndLimit(
+                     input, List.of(new SortKey("amount", true)), -1, allocator)) {
+            assertEquals(List.of(1L, 2L), amountsOf(result));
+        }
+    }
+
+    @Test
+    void limitZero_returnsZeroRows_butKeepsSchema() {
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot input = buildBatch(allocator, new String[] {"a", "b"}, new long[] {2, 1});
+             VectorSchemaRoot result = new SortLimitOperator().sortAndLimit(
+                     input, List.of(new SortKey("amount", true)), 0, allocator)) {
+            assertEquals(0, result.getRowCount());
+            assertEquals(input.getSchema(), result.getSchema());
+        }
+    }
+
+    @Test
+    void limitZero_withOffset_returnsZeroRows() {
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+             VectorSchemaRoot input = buildBatch(allocator, new String[] {"a", "b", "c"}, new long[] {3, 1, 2});
+             VectorSchemaRoot result = new SortLimitOperator().sortAndLimit(
+                     input, List.of(new SortKey("amount", true)), 0, 1, allocator)) {
+            assertEquals(0, result.getRowCount());
         }
     }
 }
